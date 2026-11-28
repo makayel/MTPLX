@@ -460,3 +460,40 @@ launchctl print system/io.opstty.mtplx | head -20                 # restitution 
   114, bras servi à 8 845 tokens au lieu de 16 384). Le harnais calibre sur deux largeurs servies
   plus une vérification, et le prompt de calibration porte une marque absente du prompt de bras —
   sinon la calibration banquifie le préfill froid que le bras doit mesurer.
+
+### 5.7 Le débit : où l'M3 Ultra arrive vraiment, et ce qui le retient
+
+Trois passes du ladder (`scripts/inkling_m3_ultra_decode_ladder.py`), même machine, prompt de
+4 096 tokens déjà en banque, réponse de 128 tokens, sampler du modèle (température 1,0),
+Optimized Speed forgé localement. Chaque ligne est la moyenne et l'extrême des runs.
+
+| Configuration | Fans | 128 tokens | 512 tokens (même prompt) | 512 tokens, prompt 16k |
+|---|---|---|---|---|
+| Contrôle (2.13.3 installé, tête de draft éteinte, profondeur épinglée 3) | default | 44 moyen, 74 max | 20-24 | 21,2 |
+| Tête de draft 8 bits (item 13) | default | **70 moyen, 87 max** | 31-33 | 39,1 |
+| Tête 8 bits + profondeur par round (`MTPLX_INKLING_DEPTH=auto`) | default | **74 moyen, 89 max** | 35,3 | — |
+| Tête 8 bits, machine encore fraîche (die 42-44 °C) | max | **79 moyen, 96 max** | 54,1 / 38,5 | 41,0 |
+| Même configuration, machine chaude (die 46-48 °C) | max | 8-27 | 15-18 | 17-22 |
+
+**L'objectif de 80 tok/s est donc atteint par bras court sur une machine fraîche** (moyenne 79,
+extrême 96 avec la tête 8 bits et la ventilation au maximum ; 70-74 moyen à ventilation normale),
+et l'écart avec les 123-129 tok/s du M5 Max reste entier : le préfixe chaud de 4 096 tokens est la
+seule condition où l'Ultra approche ce chiffre, pas le décodage long.
+
+**Ce qui retient la machine, mesuré :** la tête de draft ne change ni la mémoire pic (17,3 → 19,1
+GiB) ni l'acceptation des drafts (76-85 acceptés sur 130-164) — ce qui devient moins cher est la
+lecture de la tête de scoring, exactement ce qu'une part à 819 GB/s sans unités tensorielles a
+besoin. En revanche le débit s'effondre quand le die dépasse ~46 °C : `macmon` relève alors
+`gpu_freq_mhz = 338`, le plancher de l'horloge GPU, et le même bras tombe de 84-96 à 8-27 tok/s.
+Sur cette machine `mtplx.thermal.fan_summary()` répond `ok: False, tools: []` : **aucun contrôleur
+de ventilation n'est installé**, donc `--fan-mode smart` et `--fan-mode max` n'ont rien à commander
+(les ventilateurs y sont lus 0 tr/min, ce qui peut être une limite du capteur sur ce modèle autant
+qu'une absence de souffle). Les items 21 et 22 ne sont donc pas réglés par le seul fait que
+`Mac15,14` soit dans la liste desktop : sans contrôleur, la courbe par modèle reste une écriture
+sans effet.
+
+**Ce que la mesure exige désormais** : ouvrir une fenêtre, laisser le die redescendre sous ~40 °C
+avant de charger, et espacer les bras — les passes 2 et 3 du ladder ont mesuré la même configuration
+à 79 et à 12 tok/s à une heure d'écart, ce qui n'est pas une variance du moteur mais une dérive de
+la machine. Le ladder enregistre la température et l'horloge GPU à chaque run pour que cette
+lecture soit possible.
