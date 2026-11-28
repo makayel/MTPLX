@@ -17,10 +17,16 @@ the name.  What these tests pin:
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 import mtplx.hardware as hardware
+
+ROOT = Path(__file__).resolve().parents[1]
 
 _M3_ULTRA_ARCH = "applegpu_g15d"
 
@@ -150,3 +156,34 @@ def test_default_model_detection_carries_the_ultra_flag_without_touching_the_gpu
     assert detected["gpu_part"] == "m3 ultra"
     assert detected["gpu_is_ultra"] is True
     assert detected["memory_gib"] == 96.0
+
+
+def test_doctor_names_the_ultra_when_a_runner_rehearses_one():
+    """The Ultra read is not only an internal key: ``mtplx doctor`` has to say it, so an owner
+    (and a CI rehearsal) sees the class and which reading produced it.  Run in a fresh
+    interpreter because MLX consumes ``MLX_METAL_GPU_ARCH`` when its device initializes.
+    """
+
+    env = {**os.environ, "MLX_METAL_GPU_ARCH": _M3_ULTRA_ARCH, "PYTHONNOUSERSITE": "1"}
+    proc = subprocess.run(
+        [sys.executable, "-m", "mtplx.cli", "doctor", "--json"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    checks = json.loads(proc.stdout)["diagnostics"]["checks"]
+    gpu = next(check for check in checks if check["id"] == "gpu.identity")
+    observed = gpu["observed"]
+    assert observed["architecture"] == _M3_ULTRA_ARCH
+    assert observed["variant"] == "d" and observed["is_ultra"] is True
+    assert observed["generation"] == 15
+    assert observed["tensor_units_by_architecture"] is False
+    assert observed["architecture_provenance"] == "env"
+    assert observed["lane_authorizations"] == []
+    assert "Ultra-class" in observed["summary"]
+    # A named machine is not a measured one, so the check passes and stays uncritical.
+    assert gpu["status"] == "pass"

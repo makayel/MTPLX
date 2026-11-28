@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from mtplx import gpu_policy
 from mtplx.hf_loader import (
     cached_model_path,
     model_library_roots,
@@ -527,6 +528,27 @@ def build_diagnostic_checks(
             "the model this Mac's default routes to fits: measured peak <= unified "
             "memory (comfortable at 1.5x)",
             memory_check["fix"],
+        )
+    )
+    # The GPU read, with the provenance of every part of it.  An Ultra-class part with no
+    # tensor units, and a Mac whose Metal architecture this build cannot name, are both facts
+    # an owner should see stated rather than inferred from which lanes went quiet
+    # (docs/plans/m3-ultra-96gb.md items 1, 2 and 3).
+    gpu = gpu_policy.current_policy(chip=host.get("chip"))
+    checks.append(
+        DiagnosticCheck(
+            "gpu.identity",
+            "pass" if gpu.variant is not None else "warn",
+            "warning",
+            gpu.report(),
+            "the GPU is read from its Metal architecture (generation and class); a published "
+            "bandwidth describes the part and authorizes no lane",
+            None if gpu.variant is not None else (
+                "This build cannot name this Metal GPU, so every lane takes the oldest path. "
+                "Print what MLX reports and file it as a receipt."
+            ),
+            None,
+            "python3 -c \"import mlx.core as mx; print(mx.device_info(mx.gpu))\"",
         )
     )
     required_free = required_download_free_bytes()

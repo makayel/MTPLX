@@ -286,7 +286,8 @@ chemin stock, compteurs `fallback.*`, refus imprimés dans `/health` et
 
 | Variable | Effet | Fichier |
 |---|---|---|
-| `MTPLX_FORCE_GPU_FAMILY_FALLBACK=1` | fait emprunter à cette machine le chemin M1–M4 (répétition générale) | `mtplx/nax_detect.py:36` |
+| `MLX_METAL_GPU_ARCH=applegpu_g15d` | **fait déclarer à MLX un GPU d'M3 Ultra** : `gpu_architecture()` répond `applegpu_g15d` et `nax_available()` répond « pas d'unités tensorielles », sur n'importe quel Mac. Lu à l'initialisation du device Metal : à poser **avant** que MLX touche le GPU, donc dans un interpréteur neuf (voir §5.2) | `mtplx/nax_detect.py`, `mtplx/gpu_policy.py` |
+| `MTPLX_FORCE_GPU_FAMILY_FALLBACK=1` | fait emprunter à cette machine le chemin M1–M4, **sans changer l'architecture déclarée** (répétition de la route, pas de la machine) | `mtplx/nax_detect.py:36` |
 | `MTPLX_INKLING_NAX_PROFILE=0` | coupe le lane RC6 | `fast/nax_profile.py:71` |
 | `MTPLX_INKLING_PROMPT_FLASH` | lane P2, attention de prompt one-launch | `fast/prompt_flash.py` |
 | `MTPLX_INKLING_PROMPT_FAST` (`chunk`, `experts`, `invariant`) | largeurs de lecture du prompt | `fast/prompt_route.py:30` |
@@ -325,3 +326,54 @@ chemin stock, compteurs `fallback.*`, refus imprimés dans `/health` et
   96 GB : la contrainte est le wired macOS et les largeurs de prefill.
 - Les packs FP16 sont une politique M1/M2 (`INKLING_LEGACY_OFFER`) : un M3 Ultra doit
   rester sur les packs modernes.
+
+---
+
+## 5. Avancement — 2026-11-28, branche `refactor/ink2-m3ultra`
+
+### 5.1 Écrit et prouvé (sur ce poste M5, sans aucun claim Ultra)
+
+| Item | Ce qui a été fait | Preuve |
+|---|---|---|
+| 1, 2 | `mtplx/gpu_policy.py` : génération et classe lues de l'architecture Metal (`applegpu_g15d`), variante `d` = Ultra, règle des unités tensorielles miroir de `nax_detect`, désignation de puce, cœurs GPU. `inspect_hardware()` porte `gpu_policy`, `gpu_variant`, `gpu_is_ultra`, `gpu_high_bandwidth`, les provenances, et remplit `memory_bandwidth_class_gb_s` pour un M3 Ultra (819, marqué `published`). La phrase de 2.10 est maintenant produite par la politique. | `tests/test_gpu_policy.py`, `tests/test_m3_ultra_hardware.py`, garde sans MLX dans `tests/test_no_mlx_imports.py` |
+| 3 | Le job `m3-ultra-rehearsal` de `.github/workflows/ci.yml` sert enfin la cible « M3 Ultra / Mac Studio » de `preview_test_targets`, **sans runner self-hosted et sans prétendre qu'un Ultra existe** : il nomme le GPU à MLX et vérifie que chaque porte refuse. | le job ; tous ses tests passés localement sous la répétition |
+| 12 | `/health` (`inkling_fast`) porte la machine qui a prix la table de profondeurs (`machine_facts`) **à côté** des constantes de plausibilité qui l'ont jugée (`round_cost_band`), avec le verdict `DepthTableCheck` : une receipt Ultra s'écrit depuis des sessions servies. | `tests/test_inkling_depth_table_receipt_fields.py` |
+| 25 | `tests/test_inkling_m3_ultra_rehearsal.py` épingle l'état présent, fail-closed, sur un GPU déclaré Ultra : `device_route` refuse par classe (27) ; `product_tiles` decline par raison (6, 7) ; le lane RC6 decline **compté** (`fallback.nax_profile.no_matrix_units`) avec bits identiques au chemin stock ; aucune expérience de produit d'attention n'autorisée (`_MEASURED_RANGES` vide, identité ≠ `_PREFILL_TRIAL_DEVICE`) (24) ; la génération 15 est prix sur le budget M3/M4, pas M1/M2 (9). | ce fichier, exécuté dans un interpréteur neuf |
+| 27 | Le refus du read hyper-connection sur un Ultra de génération < 17 est testé et non plus seulement écrit dans la docstring ; le test de répétition de `tests/test_hc_verify_read.py` répond juste pour les deux répétitions (`g16s` servi, `g15d` refusé). | `tests/test_hc_verify_read.py` |
+
+### 5.2 Trois faits mesurés ce jour
+
+1. **La lettre de variante ne sépare pas un Max d'une part de base.** Ce poste (M5, 10 cœurs)
+   rend `applegpu_g17g` alors que les receipts Inkling du repo disent `applegpu_g17s` pour un
+   M5 Max. Indexer la bande passante sur `(génération, variante)` aurait attribué 614 GB/s à un
+   M5 de base : `PUBLISHED_MEMORY_BANDWIDTH_GB_S` est clé sur la **désignation exacte**
+   (`m3 ultra`, `m5 max`) et une puce nommée sans son mot de classe ne reçoit rien.
+2. **`MLX_METAL_GPU_ARCH` est lu à l'initialisation du device Metal.** Toucher le GPU d'abord,
+   poser la variable ensuite : rien ne change. Une répétition d'M3 Ultra ne peut donc pas être
+   un `monkeypatch` dans un processus qui a déjà utilisé le GPU — elle se fait dans un
+   interpréteur neuf (le test de répétition et le job CI font ainsi).
+3. **Les deux boutons ne sont pas interchangeables.** `MLX_METAL_GPU_ARCH` change ce que la
+   machine *déclare* (et ce que voient les portes qui miroitent MLX) ;
+   `MTPLX_FORCE_GPU_FAMILY_FALLBACK` ne change que la *route* et laisse l'architecture déclarée.
+   Répéter un Ultra demande le premier.
+
+### 5.3 Attendu sur la machine cible (des receipts, pas du code)
+
+| Item | À produire sur l'Ultra | Où ça atterrit |
+|---|---|---|
+| 11 | `one_row_ms`, `per_proposal_ms`, refus et `ratio` par pack, lus dans `/health` en sessions servies (bloc en place depuis l'item 12) | bandes par classe GPU dans `fast/decoder.py` |
+| 8 | A/B 512 / 2 048 / 4 096 lignes à 16k et 64k | bracket Ultra dans `prompt_route.py` |
+| 9 | A/B `MTPLX_INKLING_PROMPT_SYNC=1` à 64k : une part dual-die (`g15d`) relève-t-elle du ≤ 14 ? | `visit_handover_policy` |
+| 21 | `sysctl -n hw.model` du Studio M3 Ultra. `Mac16,7` et `Mac16,8` sont aujourd'hui dans la **liste des portables** de `mtplx/thermal.py` et rien dans le repo ne nomme l'identifiant du Studio M3 Ultra : à vérifier sur la machine, pas à deviner. | `_DESKTOP_MAC_MODELS`, courbe par modèle |
+| 24 | le tuple `("Apple M3 Ultra", "applegpu_g15d", macOS, MLX)` et les plages qualifiées pack par pack | `attention._MEASURED_RANGES` |
+| 14, 15, 16, 17, 18 | pics mémoire, wired refusé par macOS, KL par pack, 1 M tokens | catalogue, `descriptors.py`, `memory_plan.py` |
+| 19, 20 | `bare-speed-mxfp8` et `speed-nvfp4w` bâtis et mesurés sur l'Ultra | catalogue, recettes Forge |
+
+### 5.4 Harnais de mesure
+
+`scripts/inkling_m3_ultra_*` : bras de référence (les trois packs, 4k / 16k / 64k / 256k), puis un
+bouton par bras dans l'ordre du §4.2, receipts JSON portant les champs qu'une claim exige
+(matériel, modèle, quantification, sampler, nombre de tokens, profil, mode ventilation, date,
+commit) **plus** le bloc `gpu_policy`, la bande de coût de round que `/health` imprime et les
+compteurs `fallback.*`. Écrit pour être exécuté sur l'Ultra : aucune receipt de ce poste ne
+s'appelle mesurée.
