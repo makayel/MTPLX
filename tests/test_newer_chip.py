@@ -43,11 +43,14 @@ def test_only_a_newer_chip_gets_the_note():
     assert f"M{hardware.NEWEST_KNOWN_GENERATION}" in note
 
 
-def _pretend(monkeypatch, chip: str) -> None:
+def _pretend(monkeypatch, chip: str, architecture: str | None = None) -> None:
     monkeypatch.setattr(hardware.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(hardware.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(hardware, "_hardware_json", lambda: {"SPHardwareDataType": [{"chip_type": chip}]})
     monkeypatch.setattr(hardware, "_display_json", lambda: {})
+    # A test that names a chip must not inherit the architecture of the Mac
+    # running it: the GPU read is pinned here so the report is the chip's.
+    monkeypatch.setattr(hardware, "_metal_architecture", lambda: architecture)
 
     def run_text(*cmd, **_kwargs):
         if "machdep.cpu.brand_string" in cmd:

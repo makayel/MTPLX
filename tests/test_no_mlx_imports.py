@@ -103,6 +103,33 @@ def test_import_mtplx_without_mlx(tmp_path: Path) -> None:
     assert proc.stdout.strip() == "ok"
 
 
+def test_the_gpu_policy_and_the_hardware_report_answer_without_mlx(tmp_path: Path) -> None:
+    """mtplx.gpu_policy is mlx-free at import and mtplx.hardware asks the GPU through a
+    boundary that survives a blocked mlx, so doctor keeps naming the machine (and its
+    class) on a Mac whose MLX is broken instead of dropping the whole report.
+    """
+
+    proc = _run_no_mlx(
+        tmp_path,
+        [
+            "-c",
+            "import json\n"
+            "import mtplx.gpu_policy as gpu_policy\n"
+            "import mtplx.hardware as hardware\n"
+            "ultra = gpu_policy.policy_for('applegpu_g15d', chip='Apple M3 Ultra', gpu_cores=80)\n"
+            "report = hardware.inspect_hardware()\n"
+            "print(json.dumps({'ultra': ultra.report(), 'keys': sorted(report)}))",
+        ],
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ultra"]["is_ultra"] is True
+    assert payload["ultra"]["published_memory_bandwidth_gb_s"] == 819
+    for key in ("gpu_policy", "gpu_is_ultra", "memory_bandwidth_provenance"):
+        assert key in payload["keys"], key
+
+
 def test_version_without_mlx(tmp_path: Path) -> None:
     proc = _run_no_mlx(tmp_path, ["-m", "mtplx.cli", "--version"])
 

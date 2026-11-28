@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import re
 import subprocess
 import sys
 from importlib import metadata
 from typing import Any
+
+from mtplx import gpu_policy
 
 
 # Absolute tool paths: the app launches its subprocesses with a PATH that is
@@ -68,6 +71,29 @@ def _sysctl_int(name: str) -> int | None:
         return int(raw)
     except ValueError:
         return None
+
+
+def _metal_architecture() -> str | None:
+    """The GPU's own architecture string, or None when it cannot be read.
+
+    ``MLX_METAL_GPU_ARCH`` first: it is MLX's own override and the one
+    ``MTPLX_FORCE_GPU_FAMILY_FALLBACK`` drives, so a rehearsal run reports the
+    machine it is rehearsing rather than the machine it sits on.  Otherwise ask
+    MLX, lazily: ``mtplx doctor`` and ``mtplx --version`` must keep answering on a
+    Mac whose MLX is broken or blocked (``tests/test_no_mlx_imports.py``), and a
+    missing device read is a fact for the report, not a crash.
+    """
+
+    override = (os.environ.get("MLX_METAL_GPU_ARCH") or "").strip()
+    if override:
+        return override
+    try:
+        from mtplx.nax_detect import gpu_architecture
+
+        read = gpu_architecture()
+    except Exception:
+        return None
+    return read if isinstance(read, str) and read.strip() else None
 
 
 def _hardware_json() -> dict[str, Any]:
@@ -179,6 +205,11 @@ def detect_apple_silicon() -> dict[str, Any]:
         "apple_silicon_generation": generation,
         "is_apple_silicon": generation not in {"intel", "unknown"},
         "memory_gib": total_memory_gib(),
+        # Name-derived, because this call answers default-model routing on a
+        # machine that may have no working MLX to ask.  inspect_hardware() is the
+        # place that reads the GPU itself.
+        "gpu_part": gpu_policy.part_name(chip),
+        "gpu_is_ultra": gpu_policy.policy_for(None, chip=chip).is_ultra,
         "newer_chip_note": newer_chip_note(chip),
     }
 
@@ -212,11 +243,16 @@ def inspect_hardware() -> dict[str, Any]:
         gpu_cores = None
     mlx_version = _dist_version("mlx")
     mlx_lm_version = _dist_version("mlx-lm")
+    # The GPU read: its own architecture when a GPU can be asked, the part
+    # designation when it cannot.  This is what the sentence in "warnings" below
+    # now comes from, and what docs/plans/m3-ultra-96gb.md items 1 and 2 asked
+    # for: a policy with fields in it, so a lane or a memory plan can key on the
+    # class instead of comparing a generation number against 17.
+    gpu = gpu_policy.policy_for(_metal_architecture(), chip=chip, gpu_cores=gpu_cores)
     # By generation, so a chip newer than this build knows reports as the
     # newest class it does know (the GPU's own tensor-unit check is
     # mtplx.nax_detect, which reads the Metal architecture, never the name).
     is_m5 = generation == "m5"
-    is_m3_ultra = "m3 ultra" in chip.lower()
     macos_eligible = _version_tuple(macos_version) >= (26, 2)
     mlx_eligible = _version_tuple(mlx_version or "") >= (0, 31)
     tensorops_eligible = bool(
@@ -236,8 +272,12 @@ def inspect_hardware() -> dict[str, Any]:
         warnings.append("M5 TensorOps eligibility requires an MLX stack new enough for the M5 path.")
     if is_m5:
         warnings.append("Eligibility is not proof; public Neural Accelerator claims require xctrace evidence.")
-    if is_m3_ultra:
-        warnings.append("M3 Ultra should be treated as a high-bandwidth GPU path, not an M5 TensorOps path.")
+    if gpu.is_ultra:
+        warnings.append(
+            f"{gpu.describe()}: the lanes that need the M5 tensor units stay closed on this "
+            "machine until they are measured on one like it. A published bandwidth is a "
+            "reason to measure, not a reason to enable."
+        )
 
     return {
         "system": system,
@@ -257,9 +297,17 @@ def inspect_hardware() -> dict[str, Any]:
         "cpu_perflevel1_cores": perflevel1_cpu,
         "gpu": display.get("sppci_model") or display.get("_name") or "",
         "gpu_cores": gpu_cores,
+        "gpu_architecture": gpu.architecture,
+        "gpu_architecture_provenance": gpu.architecture_provenance,
+        "gpu_part": gpu.part,
+        "gpu_variant": gpu.variant,
+        "gpu_is_ultra": gpu.is_ultra,
+        "gpu_high_bandwidth": gpu.is_high_bandwidth,
+        "gpu_policy": gpu.report(),
         "unified_memory_bytes": ram_bytes,
         "unified_memory_gb": round(ram_bytes / (1024**3), 2) if ram_bytes else None,
-        "memory_bandwidth_class_gb_s": 614 if "m5 max" in chip.lower() else None,
+        "memory_bandwidth_class_gb_s": gpu.published_bandwidth_gb_s,
+        "memory_bandwidth_provenance": gpu.bandwidth_provenance,
         "mlx_version": mlx_version,
         "mlx_lm_version": mlx_lm_version,
         "metal_device": display.get("sppci_model") or display.get("_name") or chip,
