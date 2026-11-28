@@ -996,6 +996,14 @@ def prompt_text(blocks: int) -> str:
     return (PROMPT_BLOCK + "\n\n") * max(1, int(blocks)) + PROMPT_TAIL
 
 
+#: Calibration prompts carry this and arm prompts do not, so learning a width cannot pre-bank the
+#: prompt whose cold prefill the arm is measuring.
+CALIBRATION_MARKER = (
+    "Calibration pass: this paragraph is not part of the transcript below and is never sent as "
+    "part of a measured arm.\n\n"
+)
+
+
 def stream_chat(port: int, content: str, max_tokens: int) -> dict[str, Any]:
     """One streamed request, timed at the client: the first token is the first content or
     reasoning delta, not the moment prefill started (mistakes/, the-first-2-11-2-…-keyed-on-the-
@@ -1081,20 +1089,51 @@ def counters_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, i
 
 
 def calibrate_width(port: int, arm: Arm) -> dict[str, Any]:
-    """Learn this pack's tokens-per-block by serving one block, then size the arm's prompt from the
-    server's own count.  An estimated width is not a width."""
+    """Learn this pack's marginal tokens per filler block from served widths, then size the arm's.
 
-    streamed = stream_chat(port, prompt_text(1), 8)
-    latest, _health, _snapshot = server_metrics(port)
-    observed = int(latest.get("prompt_tokens") or 0)
-    if observed <= 0:
-        raise RuntimeError("the calibration request reported no prompt_tokens; width cannot be sized")
-    blocks = max(1, round(arm.target_prompt_tokens / observed))
+    A one-block probe overestimates, badly.  The blocks are identical text, so a tokenizer merges
+    across their boundaries and the cost of the 114th block is not the cost of the first: measured
+    on the Ultra on 2026-11-28, the first block read 144 prompt tokens and 114 blocks served 8845
+    - 78 a block - so an arm aimed at 16384 landed 46% short and its own verdict refused it.
+    Two served widths give the marginal price, one verification at the sized width confirms it,
+    and the width a receipt states is the width the server reported.
+
+    Every calibration prompt carries a marker the arm prompts do not: the bank matches a common
+    prefix, and calibration must not pre-bank the arm's own prompt, because an arm's first run is
+    its cold prefill.
+    """
+
+    def served(blocks: int) -> int:
+        stream_chat(port, CALIBRATION_MARKER + prompt_text(blocks), 8)
+        latest, _health, _snapshot = server_metrics(port)
+        return int(latest.get("prompt_tokens") or 0)
+
+    one = served(1)
+    five = served(5)
+    if one <= 0 or five <= 0:
+        raise RuntimeError("the calibration requests reported no prompt_tokens; width cannot be sized")
+    marginal = (five - one) / 4.0
+    if marginal <= 0:
+        marginal = float(one)
+    fixed = max(0.0, one - marginal)
+    blocks = max(1, int(round((arm.target_prompt_tokens - fixed) / marginal)))
+    probe = served(blocks)
+    corrected = False
+    if probe > 0 and abs(probe - arm.target_prompt_tokens) > WIDTH_TOLERANCE * arm.target_prompt_tokens:
+        blocks = max(1, int(round(blocks * arm.target_prompt_tokens / probe)))
+        corrected = True
+    verified = served(blocks)
     return {
-        "one_block_prompt_tokens": observed,
+        "one_block_prompt_tokens": one,
+        "five_block_prompt_tokens": five,
+        "marginal_tokens_per_block": round(marginal, 4),
+        "fixed_overhead_tokens": round(fixed, 4),
         "blocks": blocks,
         "target_prompt_tokens": arm.target_prompt_tokens,
-        "calibration_completion_characters": streamed["completion_characters"],
+        "served_at_sized_width": probe,
+        "corrected": corrected,
+        "verified_at_final_width": verified,
+        "calibration_completion_characters": 0,
     }
 
 

@@ -420,3 +420,43 @@ l'Ultra (Hugging Face et raw.githubusercontent oui) — pas de `pip install`, do
 GitHub Actions self-hosté sur cette machine en l'état. La validation y tourne par exécution
 directe des sondes (celle du job CI, rejouée sans le bouton de répétition, dit exactement ce que
 la machine réelle dit).
+
+### 5.6 Prendre une fenêtre de mesure sur studio01 : ce qui a été faux, ce qui est vrai
+
+`/Library/LaunchDaemons/io.opstty.mtplx.plist` : **`Label io.opstty.mtplx`, `RunAtLoad`,
+`KeepAlive = true`**, `mtplx serve --host 0.0.0.0 --port 8000
+--model Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed --profile sustained --fan-mode default`,
+venv `/opt/homebrew/var/mtplx/venv-2.13.3`. C'est un service système, pas un process lancé à la
+main.
+
+Mesuré le 2026-11-28 : `kill -TERM` ne l'arrête pas, launchd le relance en quelques secondes.
+Les premières fenêtres ont donc mesuré **avec le modèle de production résident** — `macmon`
+lisait 38 Go de mémoire GPU pendant un bras Inkling à 19 Go. Les receipts sont inutilisables pour
+un taux, et le harnais l'a dit de lui-même (`verdict.eligible: false`). Une fenêtre propre parle à
+launchd, pas au process :
+
+```sh
+sudo launchctl bootout system/io.opstty.mtplx                     # la fenêtre est ouverte
+# … mesures …
+sudo launchctl bootstrap system /Library/LaunchDaemons/io.opstty.mtplx.plist
+launchctl print system/io.opstty.mtplx | head -20                 # restitution vérifiée
+```
+
+À ne pas refaire :
+
+- Rejouer `ps -o command=` pour restituer le daemon **ne marche pas** : `ps` rend le chemin résolu
+  de l'interpréteur (`/opt/homebrew/Cellar/python@3.13/.../Python`), qui ne connaît pas `mtplx` ;
+  seul `/opt/homebrew/var/mtplx/venv-2.13.3/bin/python` le résout. Le script de restitution de la
+  machine est corrigé.
+- Un contrôle de santé à `ok: true` ne prouve pas que c'est la fenêtre qui a relancé le service :
+  la fenêtre 2 s'est annoncée « restaurée » alors que son propre script échouait en
+  `ModuleNotFoundError` et que launchd avait déjà tout relancé.
+- Sonde thermique sans sudo sur ce Studio : `macmon pipe --samples 1 --soc-info` (températures de
+  die, RPM des deux ventilateurs, pression mémoire, mémoire GPU résidente).
+  `mtplx.thermal.soc_temperature_c()` répond `ok: False` ici faute de ThermalForge ou TG Pro, ce
+  qui rendait le `cooldown` sensorless et les bras inaptes à un verdict.
+- Une largeur de prompt ne s'estime pas depuis un bloc : les blocs de remplissage sont identiques
+  et le tokenizer fusionne à leurs frontières (144 tokens pour le premier bloc, 78 par bloc sur
+  114, bras servi à 8 845 tokens au lieu de 16 384). Le harnais calibre sur deux largeurs servies
+  plus une vérification, et le prompt de calibration porte une marque absente du prompt de bras —
+  sinon la calibration banquifie le préfill froid que le bras doit mesurer.
