@@ -15,17 +15,70 @@ _DRAFT_HEAD_VALID_BITS = (4, 6, 8)
 _DRAFT_HEAD_GROUP_SIZES = (64, 32)
 _DRAFT_HEAD_OFF_VALUES = ("", "0", "off", "false", "no", "none")
 
+#: Memory a Mac must have before this build turns the draft-only quantized vocabulary head on by
+#: itself.  96 GiB is not a guess here: it is the machine the measurement was made on.  On an
+#: M3 Ultra 96 GB (studio01, 2026-11-28, `docs/plans/m3-ultra-96gb.md` §5.7), the 8-bit draft head
+#: took a warm 4,096-token prompt from 44 tok/s (mean of five runs, max 74) to 70 mean / 86 max, and
+#: with the per-round depth controller to 74 mean / 88 max, at the same peak memory (17.3 to 19.1
+#: GiB) and the same draft acceptance (76-85 accepted of 130-164) - the gain is a cheaper read of
+#: the scoring head, not a better drafter.  A 32 or 48 GB Mac runs the same packs and was not
+#: measured, so it keeps today's behaviour until it is.
+DRAFT_HEAD_DEFAULT_MIN_MEMORY_BYTES = 96 * 1024**3
+DRAFT_HEAD_DEFAULT_BITS = 8
+
+
+_decision_state: dict = {}
+
+
+def _machine_memory_bytes() -> int:
+    """This Mac's unified memory, read once per process (a sysctl, not a GPU probe)."""
+
+    if "memory_bytes" not in _decision_state:
+        from mtplx.hardware import total_memory_gib  # noqa: PLC0415 - no MLX in this path
+
+        _decision_state["memory_bytes"] = int(total_memory_gib() * 1024**3)
+    return int(_decision_state["memory_bytes"])
+
+
+def _memory_default_bits() -> tuple[int | None, str]:
+    if _machine_memory_bytes() >= DRAFT_HEAD_DEFAULT_MIN_MEMORY_BYTES:
+        return DRAFT_HEAD_DEFAULT_BITS, "memory default"
+    return None, "memory below the measured default"
+
+
+def draft_head_bits_source() -> str:
+    """Why this process has the bits it has: ``env``, ``off``, ``memory default``, or the reason the
+    machine default did not apply. Recomputed per call, so it always answers for the current switch."""
+
+    raw = os.environ.get(DRAFT_HEAD_BITS_ENV, "").strip().lower()
+    if raw not in _DRAFT_HEAD_OFF_VALUES:
+        return "env"
+    return "off" if raw else _memory_default_bits()[1]
+
+
+def reset_draft_head_decision() -> None:
+    """Forget the machine this process measured, so a reconfigured process re-reads it."""
+
+    _decision_state.clear()
+
 
 def draft_head_bits() -> int | None:
-    """Configured bit-width for the opt-in draft-only quantized vocabulary head.
+    """Bit-width for the draft-only quantized vocabulary head: the switch, or the machine's default.
 
-    Controlled by ``MTPLX_INKLING_DRAFT_HEAD_BITS`` (default unset/off).
-    Accepts ``4``, ``6``, or ``8`` when enabled; leaves the target vocabulary
-    head untouched and changes only draft proposal scoring.
+    ``MTPLX_INKLING_DRAFT_HEAD_BITS`` picks it explicitly (``off``, 4, 6 or 8) and always wins. A
+    switch set on every call is re-read on every call: the gate is consulted per request elsewhere
+    and a memoized switch is how a setting "set after import" silently did nothing (the same lesson
+    ``mtplx/nax_detect.py`` records for its rehearsal switch).
+
+    Leaving the switch unset is no longer the same question as turning the lane off: on a machine
+    this build has measured - 96 GiB and above - the head comes on by itself at 8 bits, and below
+    that it stays off. The head leaves the target vocabulary head untouched and changes only draft
+    proposal scoring.
     """
+
     raw = os.environ.get(DRAFT_HEAD_BITS_ENV, "").strip().lower()
     if raw in _DRAFT_HEAD_OFF_VALUES:
-        return None
+        return None if raw else _memory_default_bits()[0]
     try:
         bits = int(raw)
     except ValueError as exc:

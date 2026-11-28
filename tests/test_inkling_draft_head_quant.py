@@ -168,6 +168,14 @@ def test_draft_head_group_size_selection():
 
 
 def test_default_unset_leaves_draft_head_shared_with_zero_extra_ram(monkeypatch, tmp_path):
+    # Below the memory this build has measured (mtplx.models.inkling.draft
+    # .DRAFT_HEAD_DEFAULT_MIN_MEMORY_BYTES), an unset switch is still "shared head, zero extra RAM".
+    # The 96 GiB side of the same rule is tests/test_inkling_draft_head_default.py.
+    import mtplx.hardware as hardware
+    from mtplx.models.inkling import draft as draft_module
+
+    draft_module.reset_draft_head_decision()
+    monkeypatch.setattr(hardware, "total_memory_gib", lambda: 32.0)
     monkeypatch.delenv(DRAFT_HEAD_BITS_ENV, raising=False)
     cfg, target, captures = _build_synthetic_drafter_pack(tmp_path)
     target_bits_before = _raw_bits(target.unembed)
