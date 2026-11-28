@@ -148,7 +148,8 @@ fi
 
 COUNT=0
 for stage in "${REQUESTED[@]}"; do
-  COUNT=$(( COUNT + $(("$VENV" "$RECEIPT" groups --stage "$stage" < /dev/null | wc -l | tr -d ' ')) ))
+  LINES=$( "$VENV" "$RECEIPT" groups --stage "$stage" < /dev/null | wc -l | tr -d ' ' )
+  COUNT=$(( COUNT + LINES ))
 done
 log "${COUNT} group boot(s): one server load per pack and per switch, arms within a group share it."
 log "Each 256k and 1M arm is long. Confirm with --confirm; nothing has been loaded yet."
