@@ -46,8 +46,11 @@ a machine whose MLX is broken (``tests/test_no_mlx_imports.py``).
 from __future__ import annotations
 
 import os
+import platform
 import re
+import subprocess
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import Any
 
 #: ``applegpu_g<generation><variant>``, the architecture string MLX reports.
@@ -347,14 +350,41 @@ def _policy(
     )
 
 
+@lru_cache(maxsize=1)
+def chip_name() -> str:
+    """What this Mac calls its own part, read once per process.
+
+    Needed because the Metal architecture names the GPU variant and nothing else:
+    ``applegpu_g15d`` says Ultra-class, but the published bandwidth belongs to a
+    named part, and a policy built without the name describes the silicon without
+    describing the machine.  Read lazily and cached: a fan curve or a /health poll
+    must not pay a sysctl per call.
+    """
+
+    if platform.system() != "Darwin":
+        return ""
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
 def current_policy(*, chip: Any = None, gpu_cores: Any = None) -> GpuPolicy:
-    """This process's GPU policy, read from MLX.
+    """This process's GPU policy, read from MLX and from what the Mac names itself.
 
     MLX is imported here, not at module scope, so importing ``mtplx.gpu_policy``
     stays safe on a machine whose MLX is broken.  A failure to read the device
     becomes an unknown policy with the reason, never an exception.
     """
 
+    chip = chip or chip_name()
     architecture: Any = os.environ.get("MLX_METAL_GPU_ARCH") or None
     if architecture is None:
         try:
@@ -380,6 +410,7 @@ __all__ = [
     "TENSOR_UNITS_GENERATION_PHONE",
     "ULTRA_VARIANT",
     "current_policy",
+    "chip_name",
     "parse_gpu_architecture",
     "part_name",
     "policy_for",

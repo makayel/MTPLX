@@ -21,8 +21,8 @@ vides tant que rien n'est mesuré).
 | Fait | Valeur actuelle | Source |
 |---|---|---|
 | Classification de la puce | `m3` seulement : aucune classe Max/Ultra, aucune bande passante | `mtplx/hardware.py:105` (`classify_apple_silicon_generation`), `apps/MTPLXApp/Sources/MTPLXAppCore/Onboarding/ChipTier.swift:25` |
-| GPU M3 Ultra | `applegpu_g15d` → génération 15, classe `d` (Ultra) | `mtplx/kernels/hc_verify_read.py:540-563` (`device_route`), `tests/test_nax_detect.py:48` |
-| Bande passante déclarée | remplie uniquement pour `"m5 max"` (614) ; `None` ailleurs | `mtplx/hardware.py:262` |
+| GPU M3 Ultra | `applegpu_g15d` → génération 15, classe `d` (Ultra) — **vérifié sur la machine** (§5.5) | `mtplx/kernels/hc_verify_read.py:540-563` (`device_route`), `tests/test_nax_detect.py:48` |
+| Bande passante déclarée | était remplie uniquement pour `"m5 max"` (614) ; `None` ailleurs — **résolu par la lane**, §5.1 | `mtplx/hardware.py:262` |
 | Lanes « tensor units » (GPU gen ≥ 17) | **désactivées** sur M3 Ultra | `mtplx/nax_detect.py`, `mtplx/models/inkling/fast/prompt_flash.py:905`, `prompt_gemm.py:110`, `prompt_experts.py:82`, `nax_profile.py`, `read.py:921` |
 | Avertissement M3 Ultra | « should be treated as a high-bandwidth GPU path, not an M5 TensorOps path » — **écrit, jamais consommé** | `mtplx/hardware.py:239` |
 | Géométrie KV d'Inkling | 24 layers, 4 layers globaux (5/11/17/23), 20 layers sliding (fenêtre 1024), 8 KV heads × 128 → **16 384 octets/token global**, ~84 MiB glissant | `mtplx/models/inkling/layout.py:63` (`cache_footprint`), `tests/test_inkling_mini.py:97` |
@@ -44,8 +44,9 @@ comme un « m3 » générique, privé des lanes rapides et sans receipt propre.
      du seul `"m5 max"`.
    - Exposer `gpu_class` (`s` / `d`) et un booléen `is_ultra`, déduits de
      l'architecture Metal et non du nom commercial.
-   - Conserver le nombre de cœurs GPU (80 sur l'Ultra) dans les faits utilisés par
-     la politique, pas seulement dans le rapport.
+   - Conserver le nombre de cœurs GPU dans les faits utilisés par la politique (60 sur
+     l'Ultra de `studio01`, mesuré §5.5 — et non 80 comme écrit plus haut), pas seulement
+     dans le rapport.
    - Gain : les politiques par machine ont enfin une clé correcte pour l'Ultra.
 
 2. **Transformer l'avertissement en politique** — `mtplx/hardware.py:239`
@@ -361,7 +362,7 @@ chemin stock, compteurs `fallback.*`, refus imprimés dans `/health` et
 
 | Item | À produire sur l'Ultra | Où ça atterrit |
 |---|---|---|
-| 11 | `one_row_ms`, `per_proposal_ms`, refus et `ratio` par pack, lus dans `/health` en sessions servies (bloc en place depuis l'item 12) | bandes par classe GPU dans `fast/decoder.py` |
+| 11 | `one_row_ms`, `per_proposal_ms`, refus et `ratio` par pack, lus dans `/health` en sessions servies — **avec `MTPLX_INKLING_DEPTH=auto`**, seule condition où le contrôle observe (§5.5) | bandes par classe GPU dans `fast/decoder.py` |
 | 8 | A/B 512 / 2 048 / 4 096 lignes à 16k et 64k | bracket Ultra dans `prompt_route.py` |
 | 9 | A/B `MTPLX_INKLING_PROMPT_SYNC=1` à 64k : une part dual-die (`g15d`) relève-t-elle du ≤ 14 ? | `visit_handover_policy` |
 | 21 | `sysctl -n hw.model` du Studio M3 Ultra. `Mac16,7` et `Mac16,8` sont aujourd'hui dans la **liste des portables** de `mtplx/thermal.py` et rien dans le repo ne nomme l'identifiant du Studio M3 Ultra : à vérifier sur la machine, pas à deviner. | `_DESKTOP_MAC_MODELS`, courbe par modèle |
@@ -377,3 +378,45 @@ bouton par bras dans l'ordre du §4.2, receipts JSON portant les champs qu'une c
 commit) **plus** le bloc `gpu_policy`, la bande de coût de round que `/health` imprime et les
 compteurs `fallback.*`. Écrit pour être exécuté sur l'Ultra : aucune receipt de ce poste ne
 s'appelle mesurée.
+
+### 5.5 La machine cible, mesurée — 2026-11-28, `studio01.opstty.io`
+
+Serveur Inkling démarré depuis le checkout de la lane (`PYTHONPATH=lane`, venv 2.13.3 de la
+machine, extension native de l'installation 2.13.3), deux prompts servis, puis redémarrage à
+l'identique du serveur de production (capture préalable de son `argv`, restauration vérifiée par
+`/health`). Receipt : `benchmarks/results/inkling-roundcost-m3ultra-96g-20261128.json`.
+
+| Fait | Valeur mesurée | Ce que ça règle |
+|---|---|---|
+| Identité | `Apple M3 Ultra`, `hw.model` **`Mac15,14`**, 60 cœurs GPU (et non 80), 96 GiB, macOS 27.0, MLX 0.32.2 | item 1 (l'énoncé disait 80 cœurs) |
+| GPU | `applegpu_g15d`, classe `d`, `gpu_policy` : Ultra-class, **pas d'unités tensorielles**, 819 GB/s publié | items 1 et 2, validés sur la machine et non plus en fixture |
+| Ventilation | `Mac15,14` est **déjà** dans `_DESKTOP_MAC_MODELS`, `is_desktop_mac()` True | item 21 : l'identifiant n'est pas un trou ; il ne reste que la courbe par modèle |
+| Enveloppe | `max_recommended_working_set_size` = 83 494 174 720 o = **77,76 GiB** | item 17 : l'enveloppe n'est plus une déduction (75 %), c'est un plafond déclaré par MLX |
+| Coûts de round | `one_row` 25,15 ms ; rounds programmés 42 / 49 / 55 / 64 / 68 / 81 / 87 ms ; table retenue 25,0 → 88,0 | item 11 |
+| Verdict de bande | 1ʳᵉ proposition = **1,71**× le round une-ligne (plafond 2,0) ; chaque proposition suivante = **0,298** de ce round (bande 0,10–0,30) | item 11 confirmé : la bande n'est pas confortable, elle est **saturée** — 0,7 % de marge avant refus silencieux de la table et repli sur la forme fixe |
+| Declines comptés | `fallback.nax_profile.no_matrix_units` = **21 367** sur deux requêtes | items 4 à 7 : le lane RC6 est écrit et refusé 21 367 fois sur cette machine |
+| Débit | 36,01 tok/s de décodage à 4 931 tokens de prompt, 33,66 à 19 675 ; préfill 446,8 / 434,6 tok/s ; pic 18,60 / 21,07 GiB | item 26 (première ligne M3 Ultra), item 18 |
+| Profondeur servie | `mtp_depth` 3, `inkling_depth_policy` `default` ; 177/371 puis 203/431 drafts acceptés | item 13 |
+
+**Deux défauts révélés par la machine, à traiter avant toute claim :**
+
+1. `depth_table_check` rapporte `rounds: 0` après ~1 700 rounds réellement servis : **ce
+   n'est pas un défaut**, c'est la condition de l'item 12. Le contrôle n'est nourri que quand
+   le contrôleur de profondeur existe (`generation.py:589-594`, `table_check.observe` sous
+   `if depth_control is not None`), donc seulement avec `MTPLX_INKLING_DEPTH=auto` (les requêtes
+   servies portaient `inkling_depth_policy: default`, profondeur épinglée à 3). La receipt de
+   l'item 11 exige donc un bras **`MTPLX_INKLING_DEPTH=auto`** — le harnais en a un ; la prochaine fenêtre de mesure doit
+   l'exécuter en premier.
+2. `/health` annonce `model: mtplx-qwen36-27b-native-mtp` alors que le serveur sert le pack
+   Inkling (`model_path` = pack Inkling, `backend_id: inkling2_loop`). Un champ `model` —
+   obligatoire dans une receipt — ne peut pas être lu depuis `/health` sur cette machine.
+3. Le pack présent sur l'Ultra est un artefact **forgé localement** (`artifact_role:
+   forge-local`, forgé 2026-11-22 sous 2.13.0, `published_to_hf: null`) : les chiffres ci-dessus
+   appartiennent à l'empreinte de ce pack, pas au pack du catalogue (item 24 lie la qualification
+   à cette empreinte).
+
+**Contrainte d'environnement découverte :** `pypi.org` et `github.com` ne sont pas joignables de
+l'Ultra (Hugging Face et raw.githubusercontent oui) — pas de `pip install`, donc pas de runner
+GitHub Actions self-hosté sur cette machine en l'état. La validation y tourne par exécution
+directe des sondes (celle du job CI, rejouée sans le bouton de répétition, dit exactement ce que
+la machine réelle dit).

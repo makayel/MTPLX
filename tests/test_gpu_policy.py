@@ -17,6 +17,8 @@ is allowed to consume them:
 
 from __future__ import annotations
 
+import platform
+
 import pytest
 
 from mtplx import gpu_policy
@@ -172,6 +174,31 @@ def test_the_report_is_json_ready_and_carries_the_summary(monkeypatch):
     assert payload["summary"] == policy.describe()
     assert payload["is_ultra"] is True
     assert payload["memory_bandwidth_provenance"] == "published"
+
+
+def test_current_policy_names_the_machine_and_not_only_the_silicon(monkeypatch):
+    """The architecture says Ultra-class; only the part name carries the published figure.
+
+    Found on the real Mac Studio: ``machine_facts()`` built from the architecture alone
+    described ``applegpu_g15d`` correctly and dropped the 819 GB/s, because the figure is
+    keyed on the part.  The policy now reads what the Mac calls itself.
+    """
+
+    monkeypatch.setenv("MLX_METAL_GPU_ARCH", _M3_ULTRA)
+    monkeypatch.setattr(gpu_policy, "chip_name", lambda: "Apple M3 Ultra")
+    policy = gpu_policy.current_policy()
+    assert policy.part == "m3 ultra"
+    assert policy.is_ultra is True
+    assert policy.published_bandwidth_gb_s == 819
+    assert policy.bandwidth_provenance == "published"
+    assert policy.is_high_bandwidth is True
+    assert policy.report()["lane_authorizations"] == []
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="reads what this Mac calls itself")
+def test_a_mac_can_name_its_own_part():
+    name = gpu_policy.chip_name()
+    assert name and gpu_policy.part_name(name)
 
 
 def test_current_policy_falls_back_to_the_name_when_the_device_cannot_be_read(monkeypatch):
