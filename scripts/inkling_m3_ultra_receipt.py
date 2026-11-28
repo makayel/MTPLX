@@ -74,10 +74,20 @@ ROOT = Path(__file__).resolve().parents[1]
 M3_ULTRA_ARCH = "applegpu_g15d"
 M3_ULTRA_CHIP = "Apple M3 Ultra"
 M3_ULTRA_MEMORY_BYTES = 96 * 1024**3
+#: The GPU core counts an M3 Ultra ships.  60 is what studio01 (Mac15,14) reads, measured
+#: 2026-11-28; 80 is the other published configuration.  The plan's first draft asserted 80 for
+#: every Ultra and the machine said 60, so the count is a range here and not a constant:
+#: a 40-core part is an M3 Max wearing the same generation number.
+M3_ULTRA_GPU_CORES: tuple[int, ...] = (60, 80)
 
-#: The rehearsal switch (what MLX reports) and the route switch (what MTPLX routes to).
+#: The harness's own controls, all of them recorded in the receipts they change.
 ARCH_OVERRIDE_ENV = "MLX_METAL_GPU_ARCH"
 FALLBACK_ROUTE_ENV = "MTPLX_FORCE_GPU_FAMILY_FALLBACK"
+DOWNLOAD_ENV = "MTPLX_M3ULTRA_ALLOW_DOWNLOAD"
+PACK_ENV = "MTPLX_M3ULTRA_PACK"
+WIDTHS_ENV = "MTPLX_M3ULTRA_WIDTHS"
+FAN_MODE_ENV = "MTPLX_M3ULTRA_FAN_MODE"
+FAN_MODES = ("default", "smart", "max")
 
 #: This harness's own variables are the only MTPLX-named ones an arm may inherit.
 HARNESS_PREFIX = "MTPLX_M3ULTRA_"
@@ -216,7 +226,7 @@ def reference_arms() -> list[Arm]:
             question=f"reference state at {WIDTHS[width]} prompt tokens (4.2 step 1)",
         )
         for pack in PACKS
-        for width in WIDTHS
+        for width in selected_widths()
     ]
 
 
@@ -224,20 +234,23 @@ def switch_arms() -> list[Arm]:
     """One switch per arm, in section 4.2's order, each against a reference arm of its own."""
 
     arms: list[Arm] = []
+    pack = switch_pack()
     for arm_id, width, name, values, question in SWITCH_ORDER:
+        if width not in selected_widths():
+            continue
         for value in values:
             arms.append(
                 Arm(
                     arm_id=arm_id if len(values) == 1 else f"{arm_id}-{value}",
                     stage="switches",
-                    pack=SWITCH_BASE_PACK,
+                    pack=pack,
                     width=width,
                     switches=((name, value),),
                     runs=2,
                     max_tokens=512 if width == "16k" else 256,
                     context_window=None,
                     question=question,
-                    baseline=f"ref-{SWITCH_BASE_PACK}-{width}",
+                    baseline=f"ref-{pack}-{width}",
                 )
             )
     return arms
@@ -246,6 +259,8 @@ def switch_arms() -> list[Arm]:
 def capacity_arms() -> list[Arm]:
     """Section 4.2 step 6: the explicit 1,048,576-token window, and whether macOS refuses the wiring."""
 
+    if not capacity_selected():
+        return []
     return [
         Arm(
             arm_id=f"cap-{pack}-1m",
@@ -341,6 +356,85 @@ ATTESTATION_REQUIRED = (
 )
 
 
+def local_pack_path(pack_id: str) -> str | None:
+    """The artifact for a catalog pack that is already on this machine, or None.
+
+    An arm has to name what it measured.  A boot that resolves the catalog id over the network
+    measures a different artifact than the pack this machine was qualified on (and a measurement
+    window must not depend on a download the harness did not ask for).  MTPLX keeps local packs
+    in ``~/.mtplx/models`` with the catalog id's ``/`` folded to ``--``, and the hub cache next
+    to it.
+    """
+
+    home = Path.home()
+    candidates = [
+        home / ".mtplx" / "models" / pack_id.replace("/", "--"),
+        home / ".cache" / "huggingface" / "hub" / f"models--{pack_id.replace('/', '--')}",
+    ]
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        if (candidate / "config.json").is_file():
+            return str(candidate)
+        snapshots = candidate / "snapshots"
+        if snapshots.is_dir():
+            for revision in sorted(snapshots.iterdir(), reverse=True):
+                if (revision / "config.json").is_file():
+                    return str(revision)
+    return None
+
+
+def downloads_allowed() -> bool:
+    return str(os.environ.get(DOWNLOAD_ENV, "")).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _requested_widths() -> list[str]:
+    """The widths named in ``MTPLX_M3ULTRA_WIDTHS``, validated, or an empty list for the whole table."""
+
+    known = list(WIDTHS) + [CAPACITY_WIDTH]
+    requested = [part.strip() for part in str(os.environ.get(WIDTHS_ENV, "")).split(",") if part.strip()]
+    unknown = [name for name in requested if name not in known]
+    if unknown:
+        raise SystemExit(f"{WIDTHS_ENV}: unknown widths {unknown}; known: {known}")
+    return requested
+
+
+def selected_widths() -> list[str]:
+    """The prompt widths the reference and switch tables are measured at, in order.
+
+    The default is the whole table: narrowing a run is a decision that has to be written down in
+    the environment, because a 256k reference arm is a ten-minute prefill three times over and a
+    window that cannot afford it must say which widths it measured rather than quietly run fewer.
+    """
+
+    requested = _requested_widths()
+    return [name for name in WIDTHS if not requested or name in requested]
+
+
+def capacity_selected() -> bool:
+    """Whether the 1M-token capacity stage is in this run (it is, unless a window narrows it out)."""
+
+    requested = _requested_widths()
+    return not requested or CAPACITY_WIDTH in requested
+
+
+def switch_pack() -> str:
+    """The pack the switch arms are actually measured on.
+
+    The table plans them on Optimized Quality (the fullest pack, the one whose lanes matter at
+    96 GB).  A machine that does not hold that pack measures the switches on a pack it does
+    hold: the comparison stays like-for-like because each switch arm is compared with the
+    reference arm of the same pack and width, and the substitution is written into every
+    receipt of the group.
+    """
+
+    preferred = [os.environ.get(PACK_ENV, ""), SWITCH_BASE_PACK, "optimized-speed", "bare-speed"]
+    for candidate in preferred:
+        if candidate in PACKS and local_pack_path(PACKS[candidate]["id"]):
+            return candidate
+    return SWITCH_BASE_PACK
+
+
 def machine_attestation(machine: dict[str, Any]) -> dict[str, Any]:
     """Decide, from a hardware block alone, whether it attests a real M3 Ultra.  Pure: the
     self-check exercises it against invented blocks, and ``validate`` runs it on receipts written
@@ -366,8 +460,11 @@ def machine_attestation(machine: dict[str, Any]) -> dict[str, Any]:
         refusals.append(f"unified_memory_bytes is {memory}, above a 96 GB part")
 
     cores = int(machine.get("gpu_cores") or 0)
-    if cores != 80:
-        refusals.append(f"gpu_cores is {cores}, not the 80 an M3 Ultra ships (plan item 1)")
+    if cores not in M3_ULTRA_GPU_CORES:
+        refusals.append(
+            f"gpu_cores is {cores}, not one of the {M3_ULTRA_GPU_CORES} an M3 Ultra ships "
+            "(60 read on studio01, Mac15,14)"
+        )
 
     if machine.get(ARCH_OVERRIDE_ENV) or machine.get("mlx_gpu_arch_override"):
         refusals.append(
@@ -696,24 +793,33 @@ def arm_environment(arm: Arm) -> dict[str, str]:
 
 
 def boot_server(arm: Arm, port: int, log_path: Path) -> subprocess.Popen:
+    pack_id = PACKS[arm.pack]["id"]
+    local = local_pack_path(pack_id)
+    if local is None and not downloads_allowed():
+        raise RuntimeError(
+            f"{pack_id} is not on this machine and {DOWNLOAD_ENV} is not set: refusing to measure "
+            "an artifact the harness pulled during the window"
+        )
+    fan_mode = str(os.environ.get(FAN_MODE_ENV, "default")).strip().lower() or "default"
+    if fan_mode not in FAN_MODES:
+        raise RuntimeError(f"{FAN_MODE_ENV}={fan_mode!r} is not one of {FAN_MODES}")
     argv = [
         sys.executable,
         "-m",
         "mtplx.cli",
         "serve",
         "--model",
-        PACKS[arm.pack]["id"],
+        local or pack_id,
         "--port",
         str(port),
         "--host",
         "127.0.0.1",
         "--yes",
-        "--json",
         "--no-stats-footer",
         "--warmup-tokens",
         "0",
         "--fan-mode",
-        "max",
+        fan_mode,
         "--temperature",
         str(SAMPLER["temperature"]),
         "--max-tokens",
@@ -1081,8 +1187,28 @@ def build_receipt(
         "arm": arm.to_dict(),
         "machine_attestation": attestation,
         "hardware": _trim(machine),
-        "model": health.get("model_path") or health.get("model") or PACKS[arm.pack]["id"],
-        "model_id": health.get("model") or PACKS[arm.pack]["id"],
+        "model": local_pack_path(PACKS[arm.pack]["id"]) or health.get("model_path") or PACKS[arm.pack]["id"],
+        "switch_pack_substitution": (
+            {"planned": SWITCH_BASE_PACK, "measured": arm.pack}
+            if arm.stage == "switches" and arm.pack != SWITCH_BASE_PACK
+            else None
+        ),
+        "harness": {
+            "widths_measured": selected_widths() + ([CAPACITY_WIDTH] if capacity_selected() else []),
+            "fan_mode_passed_to_the_server": str(os.environ.get(FAN_MODE_ENV, "default")).strip().lower() or "default",
+            "downloads_allowed": downloads_allowed(),
+            "pack_env": os.environ.get(PACK_ENV) or None,
+        },
+        "pack_id": PACKS[arm.pack]["id"],
+        "pack_artifact": {
+            "requested": PACKS[arm.pack]["id"],
+            "resolved": local_pack_path(PACKS[arm.pack]["id"]),
+            "source": "local" if local_pack_path(PACKS[arm.pack]["id"]) else "catalog",
+        },
+        # /health's model id cannot carry a claim on this machine: measured 2026-11-28, it labelled
+        # an Inkling server (backend_id inkling2_loop) as 'mtplx-qwen36-27b-native-mtp'.  It is
+        # recorded as evidence of that defect, never as the model a receipt names.
+        "health_reported_model_id": health.get("model"),
         "quantization": PACKS[arm.pack]["quantization"],
         "sampler": {
             "requested": dict(SAMPLER),
@@ -1157,6 +1283,28 @@ def port_is_free(port: int) -> bool:
         return probe.connect_ex(("127.0.0.1", port)) != 0
 
 
+def measurable_group(group: list[Arm]) -> tuple[list[Arm], list[dict[str, Any]]]:
+    """The arms this machine can serve, and the ones it refuses, with the reason.
+
+    A missing pack is not a measurement to be improvised during the window: pulling a 20 GB
+    artifact between arms changes the machine under the run.
+    """
+
+    runnable: list[Arm] = []
+    skipped: list[dict[str, Any]] = []
+    for arm in group:
+        pack_id = PACKS[arm.pack]["id"]
+        if local_pack_path(pack_id) is None and not downloads_allowed():
+            skipped.append({
+                "arm_id": arm.arm_id,
+                "pack_id": pack_id,
+                "reason": f"not on this machine and {DOWNLOAD_ENV} is not set",
+            })
+        else:
+            runnable.append(arm)
+    return runnable, skipped
+
+
 def run_group(group_name: str, out_dir: Path, port: int) -> int:
     """One server boot, the arms of its group in width order, one receipt per arm."""
 
@@ -1165,13 +1313,17 @@ def run_group(group_name: str, out_dir: Path, port: int) -> int:
         print(f"unknown group {group_name!r}; groups: {', '.join(sorted(grouped))}", file=sys.stderr)
         return 2
     group = grouped[group_name]
-    arm_first = group[0]
-    if not port_is_free(port):
-        print(f"port {port} is already answering; refusing to boot beside somebody else's daemon", file=sys.stderr)
-        return 3
     machine = collect_machine()
     attestation = machine_attestation(machine)
-    print(json.dumps({"group": group_name, "machine_attestation": attestation}, sort_keys=True), flush=True)
+    group, skipped = measurable_group(group)
+    print(json.dumps({"group": group_name, "machine_attestation": attestation, "arms_skipped": skipped}, sort_keys=True), flush=True)
+    if not group:
+        print(
+            f"no arm of {group_name!r} can run here: none of its packs is on this machine and "
+            f"{DOWNLOAD_ENV} is not set.",
+            file=sys.stderr,
+        )
+        return 6
     if not attestation["attested"]:
         print(
             "refusing to measure: this is not the M3 Ultra 96 GB the plan's receipts are for. "
@@ -1180,6 +1332,10 @@ def run_group(group_name: str, out_dir: Path, port: int) -> int:
             file=sys.stderr,
         )
         return 4
+    arm_first = group[0]
+    if not port_is_free(port):
+        print(f"port {port} is already answering; refusing to boot beside somebody else's daemon", file=sys.stderr)
+        return 3
     # The daemon's log is evidence, and it sits beside the receipts it produced.
     log_path = out_dir / "logs" / f"inkling-m3ultra-{group_name}-serve.log"
     process = boot_server(arm_first, port, log_path)
@@ -1311,12 +1467,14 @@ def cmd_validate(paths: list[Path]) -> int:
 _ULTRA_BLOCK = {
     "chip": "Apple M3 Ultra",
     "apple_silicon_generation": "m3",
-    "model_identifier": "Mac16,11",
+    # Read on the machine itself, 2026-11-28 (studio01): the plan's first draft said Mac16,x and
+    # 80 cores, the Mac Studio says Mac15,14 and 60.
+    "model_identifier": "Mac15,14",
     "gpu_architecture": M3_ULTRA_ARCH,
     "gpu_architecture_provenance": "metal",
     "gpu_variant": "d",
     "gpu_is_ultra": True,
-    "gpu_cores": 80,
+    "gpu_cores": 60,
     "unified_memory_bytes": 96 * 1024**3,
     "desktop_mac": True,
     "in_desktop_mac_ledger": True,
@@ -1375,9 +1533,14 @@ def _synthetic_receipt(arm: Arm, block: dict[str, Any], *, claim: str = "measure
 
 
 def self_check() -> int:
-    """Run every rule against invented blocks.  No MLX, no model, no server, no GPU."""
+    """Run every rule against invented blocks.  No MLX, no model, no server, no GPU.
+
+    The arm table is checked as *planned*: a window that narrowed the widths would otherwise
+    fail an ordering rule it did not break (a 16k-only window holds no 64k handover arm).
+    """
 
     failures: list[str] = []
+    narrowed = {name: os.environ.pop(name, None) for name in (WIDTHS_ENV, PACK_ENV, DOWNLOAD_ENV)}
 
     def expect(condition: bool, label: str) -> None:
         if not condition:
@@ -1391,6 +1554,8 @@ def self_check() -> int:
     expect(renamed["attested"] is False, f"{ARCH_OVERRIDE_ENV} was allowed to attest a machine")
     few_cores = machine_attestation({**_ULTRA_BLOCK, "gpu_cores": 40})
     expect(few_cores["attested"] is False, "a 40-core Ultra (an M3 Max class read) was attested")
+    other_configuration = machine_attestation({**_ULTRA_BLOCK, "gpu_cores": 80})
+    expect(other_configuration["attested"] is True, f"the 80-core Ultra configuration was refused: {other_configuration['refusals']}")
 
     plan = arms()
     reference = [arm for arm in plan if arm.stage == "reference"]
@@ -1412,6 +1577,9 @@ def self_check() -> int:
     grouped = groups()
     expect(len(groups("reference")) == len(PACKS), "the reference stage is not one boot per pack")
     expect(all(len(group) >= 1 for group in grouped.values()), "an empty group")
+    for name, value in narrowed.items():
+        if value is not None:
+            os.environ[name] = value
 
     good = _synthetic_receipt(switching[0], dict(_ULTRA_BLOCK))
     expect(good["claim"] == "measured", "an attested synthetic receipt did not claim measured")

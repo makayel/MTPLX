@@ -174,6 +174,12 @@ for stage in "${REQUESTED[@]}"; do
     "$VENV" "$RECEIPT" arm --group "$group_name" --out "$OUT" --port "$PORT" < /dev/null >> "$LOG" 2>&1
     arm_rc=$?
     print -r -- "$(tail -n 12 "$LOG")"
+    if (( arm_rc == 6 )); then
+      # A group whose pack is not on this machine is not a failure to retry: measuring it would
+      # mean pulling a 20 GB artifact between arms, which changes the machine under the run.
+      log "group ${group_name} skipped: its pack is not on this machine (${MTPLX_M3ULTRA_ALLOW_DOWNLOAD:+} set for downloads)"
+      continue
+    fi
     if (( arm_rc != 0 )); then
       print -u2 "group ${group_name} failed with exit ${arm_rc}; stopping so GPU time is not spent on a broken setup. Receipts already written stay under ${OUT}."
       exit $arm_rc
