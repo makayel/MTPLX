@@ -24,10 +24,12 @@ MTPLX_NATIVE_ENGINE=0 serves the fast step from the MLX graph (a diagnostic roll
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 
 import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache, KVCache
 
+from mtplx import gpu_policy
 from ..cache import WindowCache
 # First: the engine's compiled module loads before the weights and before any Metal kernel.
 from . import engine_site
@@ -493,7 +495,8 @@ def observe_fast_request(fn, rt, *args, **kwargs):
 
 def fast_health(rt=None):
     report = {"mode": fast_mode(), "stages": stage_spec() or "reference", "process": fast_route_counts(),
-              "engine": engine_site.health()}
+              "engine": engine_site.health(), "machine": machine_facts(),
+              "round_cost_band": round_cost_band()}
     if rt is not None:
         report["round_cost_ms"] = getattr(rt, "round_cost_ms", None)
         report["round_cost_detail"] = getattr(rt, "round_cost_detail", None)
@@ -502,6 +505,38 @@ def fast_health(rt=None):
     return report
 
 
+@lru_cache(maxsize=1)
+def machine_facts() -> dict:
+    """The GPU this depth table was priced on, with the provenance of that reading.
+
+    Item 12 of ``docs/plans/m3-ultra-96gb.md``: the depth controller's plausibility band
+    (item 11) is the one place the Inkling path degrades in silence — a table refused on
+    an M3 Ultra because the bands came from M5 loads falls back to the fixed shape, and a
+    fixed shape is not wrong, only quiet.  A receipt for an Ultra therefore needs the
+    machine named in the same document that says whether its rounds fit the band, from a
+    served session rather than a bench.  Cached for the process: a machine does not change
+    under it, and ``/health`` answers often.
+    """
+
+    return gpu_policy.current_policy().report()
+
+
+def round_cost_band() -> dict:
+    """The constants a measured round table was judged against, published with it.
+
+    Without these, a ``round_cost_detail`` that says the table was refused cannot be read
+    on another machine: the band is today the M5's, and item 11 is precisely the question
+    of what it should be on an Ultra-class part.
+    """
+
+    return {
+        "plausible_first_max": PLAUSIBLE_FIRST_MAX,
+        "per_proposal_band": list(PER_PROPOSAL_BAND),
+        "fixed_shape_per_proposal": FIXED_SHAPE_PER_PROPOSAL,
+        "provenance": "measured on M5 Max loads",  # until item 11 measures another part
+    }
+
+
 __all__ = ["DECLINED", "DepthTableCheck", "FastDecoder", "FastPending", "fast_enabled", "fast_health", "fast_mode",
-           "fit_round_costs", "measure_round_costs", "observe_fast_request", "round_commit_enabled",
-           "round_costs"]
+           "fit_round_costs", "machine_facts", "measure_round_costs", "observe_fast_request",
+           "round_commit_enabled", "round_cost_band", "round_costs"]

@@ -22,6 +22,9 @@ dist/
 mtplx/_engine*.so
 mtplx/_engine*.dylib
 
+# Local agent coordination notes (herdr panes leave their briefs here)
+.herdr/
+
 # Model weights and generated artifacts
 /models/
 outputs/
