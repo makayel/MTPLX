@@ -8,6 +8,7 @@ a moved sign of zero counts as a difference.
 from __future__ import annotations
 
 import os
+import re
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -588,12 +589,21 @@ def test_lanes_per_row_follow_the_library_pass_plan(rows, outputs, lanes):
 
 
 def test_the_rehearsal_architecture_is_what_mlx_reports_when_set():
-    # Under MLX_METAL_GPU_ARCH=applegpu_g16s the library takes its generation
-    # 16 kernels and the read must follow it (the M1-M4 rehearsal switch).
+    # Under MLX_METAL_GPU_ARCH the library takes the named part's generation kernels and
+    # the read must follow it.  The two rehearsals this repo runs name different answers:
+    # applegpu_g16s is the M1-M4 switch (generation 16, single-die: MLX serves the wide
+    # gemv here and the read follows), and applegpu_g15d is the M3 Ultra rehearsal (item
+    # 27 of docs/plans/m3-ultra-96gb.md: MLX serves the gemv from generation 15, but no
+    # Ultra below generation 17 has measured this read, so refusing it is the answer).
     from mtplx.nax_detect import gpu_architecture
 
     forced = os.environ.get("MLX_METAL_GPU_ARCH")
     if not forced:
         pytest.skip("run under the rehearsal switch to exercise this")
     assert gpu_architecture() == forced
-    assert hc_verify_read.device_route(forced)[0]
+    served, why = hc_verify_read.device_route(forced)
+    match = re.fullmatch(r"applegpu_g(\d{2})([a-z])", forced.strip().lower())
+    if match is not None and match.group(2) == "d" and int(match.group(1)) < 17:
+        assert served is False and "Ultra" in why, (served, why)
+    else:
+        assert served, why

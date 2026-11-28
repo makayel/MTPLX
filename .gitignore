@@ -17,6 +17,11 @@ env/
 build/
 dist/
 
+# Native build output (setup.py stages the engine extension here; a source checkout that
+# builds it must not leave the artifact looking like an untracked change)
+mtplx/_engine*.so
+mtplx/_engine*.dylib
+
 # Model weights and generated artifacts
 /models/
 outputs/

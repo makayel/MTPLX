@@ -21,3 +21,86 @@ jobs:
       - run: python -m pip install "openai==2.52.0"
       - run: python -m pytest tests/test_no_mlx_imports.py tests/test_public_cli.py tests/test_runtime_kpis.py tests/test_server_openai.py tests/test_server_responses.py tests/test_endpoint_probe_hygiene.py tests/test_openai_bridge.py tests/test_thermal.py tests/test_cache_state.py tests/test_aria2_downloader.py
       - run: python -m compileall -q mtplx tests
+
+  # Plan item 3 of docs/plans/m3-ultra-96gb.md.  SUPPORT_MATRIX["preview_test_targets"]
+  # in mtplx/diagnostics.py names an "M3 Ultra / Mac Studio" preview target that no
+  # runner serves, so every Ultra claim was untestable.  This job rehearses one on the
+  # hosted Apple Silicon class ci.yml already uses: no self-hosted runner, and no claim
+  # that a real Ultra is present.
+  #
+  # Two rehearsal switches, and they are not interchangeable:
+  #
+  #   MLX_METAL_GPU_ARCH=applegpu_g15d  changes what MLX *reports*.  MLX reads it when
+  #     its Metal device initializes (measured on this repo's M5: device_info then says
+  #     applegpu_g15d), so nax_detect.gpu_architecture() reports a generation-15
+  #     Ultra-class GPU and nax_available() says no tensor units on any Mac.  This job
+  #     uses it, because the refusal has to come from the machine the engine sees.
+  #   MTPLX_FORCE_GPU_FAMILY_FALLBACK=1  changes only what MTPLX *routes to*, leaving
+  #     the reported architecture alone (mtplx/nax_detect.py).  Not used here: it would
+  #     rehearse the M1-M4 route on a generation-17 read instead of the Ultra's own,
+  #     and gates that mirror what MLX itself does would keep the M5 answer.
+  #
+  # Fail-closed, in the direction the plan asks: every assertion here is that a
+  # tensor-unit lane REFUSES this machine and prints why (nax_available False,
+  # hc_verify_read.device_route refused, library products declining with
+  # "no matrix units", fallback.nax_profile.no_matrix_units counted).  Nothing asserts
+  # that a lane engages, gpu_policy's lane_authorizations stay empty, and the
+  # architecture is labelled ``env``: a named machine, never a measured one.
+  m3-ultra-rehearsal:
+    name: M3 Ultra rehearsal (tensor-unit lanes must refuse it)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -U pip
+      - run: python -m pip install -e ".[dev]"
+      - name: Ask the device what it reports, and what every gate says about it
+        env:
+          MLX_METAL_GPU_ARCH: applegpu_g15d
+        run: |
+          python - <<'EOF'
+          import json
+
+          import mlx.core as mx
+
+          from mtplx import gpu_policy, nax_detect
+          from mtplx.kernels import hc_verify_read
+          from mtplx.models.inkling.fast import library_gemm
+
+          assert mx.metal.is_available(), "the rehearsal must ask a Metal device what it reports"
+          architecture = nax_detect.gpu_architecture()
+          assert architecture == "applegpu_g15d", architecture
+
+          # The read is labelled env: this job named a GPU, it did not measure a Mac.
+          policy = gpu_policy.current_policy()
+          print(json.dumps(policy.report(), default=str))
+          assert policy.architecture_provenance == "env", policy.report()
+          assert policy.generation == 15 and policy.variant == "d" and policy.is_ultra is True
+          assert policy.tensor_units_by_architecture is False
+          assert policy.report()["lane_authorizations"] == []
+
+          # The route gate every Inkling and QSA lane reads.
+          assert nax_detect.nax_hardware_available() is False
+          assert nax_detect.nax_available() is False
+
+          # The hyper-connection verify read refuses this Ultra by class (item 27).
+          served, why = hc_verify_read.device_route(architecture)
+          assert served is False and "Ultra" in why, (served, why)
+
+          # The library products decline by reason, not by silence (items 6 and 7):
+          # a matvec is the library's own launch at any generation, a two-dimensional
+          # product wants the matrix units this part does not have.
+          assert library_gemm.gpu_generation() == 15
+          assert library_gemm.product_tiles(1, 2048, 2048)[1] is None
+          decline = library_gemm.product_tiles(16, 1024, 2048)[1]
+          assert decline and "no matrix units" in decline, decline
+          print("refused:", why, "/", decline)
+          EOF
+      - name: Detector, GPU policy and the counted declines on that named machine
+        env:
+          MLX_METAL_GPU_ARCH: applegpu_g15d
+        run: python -m pytest -rs tests/test_nax_detect.py tests/test_gpu_policy.py tests/test_inkling_fast_nax_profile.py tests/test_runtime_env_latebind.py tests/test_inkling_m3_ultra_rehearsal.py tests/test_hc_verify_read.py
+      - name: The Ultra in the hardware report, with no override in the way
+        run: python -m pytest tests/test_m3_ultra_hardware.py
