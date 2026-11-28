@@ -58,6 +58,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -524,14 +525,66 @@ def _gpu_policy_report() -> dict[str, Any]:
     return dict(gpu_policy.current_policy().report())
 
 
+def _macmon_reading() -> dict[str, Any]:
+    """One sudoless sensor sample from macmon, when this machine has it.
+
+    MTPLX's own die reading needs a fan controller installed (ThermalForge or TG Pro): on the
+    Mac Studio it answers ``ok: False``, and a harness with no temperature cannot separate a
+    throttle from a policy effect - the exact mistake the repo's ledger records for back-to-back
+    A/B arms.  ``macmon pipe`` reads IOReport without privileges and reports die temperatures,
+    fan RPM, memory pressure and GPU residency, which is enough to gate a cooldown.
+    """
+
+    candidates = [shutil.which("macmon"), str(Path.home() / "bin" / "macmon")]
+    binary = next((found for found in candidates if found and Path(found).is_file()), None)
+    if binary is None:
+        return {"ok": False, "celsius": None, "sensor": None, "source": "macmon absent"}
+    try:
+        result = subprocess.run(
+            [binary, "pipe", "--samples", "1", "--soc-info"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except Exception as error:
+        return {"ok": False, "celsius": None, "sensor": None, "source": f"macmon failed: {type(error).__name__}"}
+    sample: dict[str, Any] = {}
+    for line in reversed(result.stdout.strip().splitlines()):
+        try:
+            sample = json.loads(line)
+            break
+        except json.JSONDecodeError:
+            continue
+    temperatures = sample.get("temp") or {}
+    values = [float(value) for value in temperatures.values() if isinstance(value, (int, float))]
+    if not values:
+        return {"ok": False, "celsius": None, "sensor": None, "source": "macmon reported no temperature"}
+    return {
+        "ok": True,
+        "celsius": round(max(values), 2),
+        "sensor": "macmon:" + ",".join(sorted(temperatures)),
+        "source": "macmon pipe --samples 1 --soc-info",
+        "fans": sample.get("fans") or [],
+        "memory_pressure_percent": (sample.get("memory") or {}).get("pressure_percent"),
+        "gpu_memory_in_use_bytes": sample.get("gpu_mem_in_use"),
+        "soc": sample.get("soc"),
+    }
+
+
 def die_temperature() -> dict[str, Any]:
-    """The hottest CPU-die sensor MTPLX can read, or an honest ``ok: False``."""
+    """The hottest CPU-die sensor MTPLX can read, or macmon's, or an honest ``ok: False``."""
 
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from mtplx.thermal import fan_summary, soc_temperature_c  # noqa: PLC0415
 
     reading = dict(soc_temperature_c())
+    reading["source"] = "mtplx.thermal.soc_temperature_c"
+    if not reading.get("ok"):
+        alternative = _macmon_reading()
+        if alternative.get("ok"):
+            return alternative
     reading["fan_summary"] = _trim(fan_summary())
     return reading
 

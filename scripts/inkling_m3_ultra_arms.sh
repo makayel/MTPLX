@@ -124,13 +124,13 @@ fi
 
 # Cheap, GPU-free discipline first: the harness's own rules, then who this machine is.
 log "self-check (no GPU)"
-"$VENV" "$RECEIPT" --self-check < /dev/null | tee -a "$LOG"
-self_rc=$pipestatus[1]
+self_rc=0
+"$VENV" "$RECEIPT" --self-check < /dev/null | tee -a "$LOG" || self_rc=$pipestatus[1]
 (( self_rc == 0 )) || { print -u2 "harness self-check failed with $self_rc"; exit 2 }
 
 log "preflight: asking this machine what it is"
-"$VENV" "$RECEIPT" preflight < /dev/null >| ${LOGDIR}/inkling-m3ultra-preflight-${STAMP}.json
-preflight_rc=$?
+preflight_rc=0
+"$VENV" "$RECEIPT" preflight < /dev/null >| ${LOGDIR}/inkling-m3ultra-preflight-${STAMP}.json || preflight_rc=$?
 if (( preflight_rc != 0 )); then
   print -u2 "preflight refused this machine (exit $preflight_rc); see ${LOGDIR}/inkling-m3ultra-preflight-${STAMP}.json"
   exit $preflight_rc
@@ -161,8 +161,8 @@ for stage in "${REQUESTED[@]}"; do
     [[ -n "$group_name" ]] || continue
     log "--- group ${group_name} (${group_arms}) ---"
     log "cooldown until the die is back at its starting value"
-    "$VENV" "$RECEIPT" cooldown < /dev/null >> "$LOG" 2>&1
-    cooldown_rc=$?
+    cooldown_rc=0
+    "$VENV" "$RECEIPT" cooldown < /dev/null >> "$LOG" 2>&1 || cooldown_rc=$?
     if (( cooldown_rc == 1 )); then
       print -u2 "the machine did not cool down (exit 1); refusing to measure an arm against a hot Mac"
       exit 1
@@ -172,8 +172,8 @@ for stage in "${REQUESTED[@]}"; do
     # The arm's own output goes to a file, never through a pipe: a child that forks a server is
     # read from the file (mistakes/, piping-a-boot-script-that-forks-a-background-watchdog-into-tail).
     log "measuring ${group_name}: watch it with tail -f ${LOG}"
-    "$VENV" "$RECEIPT" arm --group "$group_name" --out "$OUT" --port "$PORT" < /dev/null >> "$LOG" 2>&1
-    arm_rc=$?
+    arm_rc=0
+    "$VENV" "$RECEIPT" arm --group "$group_name" --out "$OUT" --port "$PORT" < /dev/null >> "$LOG" 2>&1 || arm_rc=$?
     print -r -- "$(tail -n 12 "$LOG")"
     if (( arm_rc == 6 )); then
       # A group whose pack is not on this machine is not a failure to retry: measuring it would
@@ -185,8 +185,8 @@ for stage in "${REQUESTED[@]}"; do
       print -u2 "group ${group_name} failed with exit ${arm_rc}; stopping so GPU time is not spent on a broken setup. Receipts already written stay under ${OUT}."
       exit $arm_rc
     fi
-    "$VENV" "$RECEIPT" validate "$OUT" < /dev/null 2>&1 | tee -a "$LOG"
-    validate_rc=$pipestatus[1]
+    validate_rc=0
+    "$VENV" "$RECEIPT" validate "$OUT" < /dev/null 2>&1 | tee -a "$LOG" || validate_rc=$pipestatus[1]
     (( validate_rc == 0 )) || print -u2 "validator found problems in ${OUT} (exit ${validate_rc})"
   done < <("$VENV" "$RECEIPT" groups --stage "$stage" < /dev/null)
 done
