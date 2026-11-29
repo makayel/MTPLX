@@ -461,39 +461,55 @@ launchctl print system/io.opstty.mtplx | head -20                 # restitution 
   plus une vérification, et le prompt de calibration porte une marque absente du prompt de bras —
   sinon la calibration banquifie le préfill froid que le bras doit mesurer.
 
-### 5.7 Le débit : où l'M3 Ultra arrive vraiment, et ce qui le retient
+### 5.7 Le débit : la lecture appairée annule la lecture en table
 
-Trois passes du ladder (`scripts/inkling_m3_ultra_decode_ladder.py`), même machine, prompt de
+Quatre passes du ladder (`scripts/inkling_m3_ultra_decode_ladder.py`), même machine, prompt de
 4 096 tokens déjà en banque, réponse de 128 tokens, sampler du modèle (température 1,0),
-Optimized Speed forgé localement. Chaque ligne est la moyenne et l'extrême des runs.
+Optimized Speed forgé localement.
 
-| Configuration | Fans | 128 tokens | 512 tokens (même prompt) | 512 tokens, prompt 16k |
-|---|---|---|---|---|
-| Contrôle (2.13.3 installé, tête de draft éteinte, profondeur épinglée 3) | default | 44 moyen, 74 max | 20-24 | 21,2 |
-| Tête de draft 8 bits (item 13) | default | **70 moyen, 87 max** | 31-33 | 39,1 |
-| Tête 8 bits + profondeur par round (`MTPLX_INKLING_DEPTH=auto`) | default | **74 moyen, 89 max** | 35,3 | — |
-| Tête 8 bits, machine encore fraîche (die 42-44 °C) | max | **79 moyen, 96 max** | 54,1 / 38,5 | 41,0 |
-| Même configuration, machine chaude (die 46-48 °C) | max | 8-27 | 15-18 | 17-22 |
+Passes 1-3, chaque configuration = un boot dans l'ordre de la table, état thermique non contrôlé :
+contrôle 44 moyen / 74 max ; tête de draft 8 bits 70 / 87 ; tête + profondeur par round 74 / 89 ;
+tête + fans « max » 79 / 96. Puis, une heure plus tard, **la même configuration : 8-27**. Le
+facteur commun n'était pas le bouton mais l'état de la machine (`gpu_freq_mhz = 338`, le plancher
+d'horloge, et `powermetrics --samplers thermal` répondant `pressure level: Trapping`).
 
-**L'objectif de 80 tok/s est donc atteint par bras court sur une machine fraîche** (moyenne 79,
-extrême 96 avec la tête 8 bits et la ventilation au maximum ; 70-74 moyen à ventilation normale),
-et l'écart avec les 123-129 tok/s du M5 Max reste entier : le préfixe chaud de 4 096 tokens est la
-seule condition où l'Ultra approche ce chiffre, pas le décodage long.
+Passe 4, machine ramenée à 34 °C avant de charger, contrôleur de ventilation installé et vérifié
+(3 640 tr/min lus pendant les bras), température **et horloge GPU** enregistrées à chaque run :
 
-**Ce qui retient la machine, mesuré :** la tête de draft ne change ni la mémoire pic (17,3 → 19,1
-GiB) ni l'acceptation des drafts (76-85 acceptés sur 130-164) — ce qui devient moins cher est la
-lecture de la tête de scoring, exactement ce qu'une part à 819 GB/s sans unités tensorielles a
-besoin. En revanche le débit s'effondre quand le die dépasse ~46 °C : `macmon` relève alors
-`gpu_freq_mhz = 338`, le plancher de l'horloge GPU, et le même bras tombe de 84-96 à 8-27 tok/s.
-Sur cette machine `mtplx.thermal.fan_summary()` répond `ok: False, tools: []` : **aucun contrôleur
-de ventilation n'est installé**, donc `--fan-mode smart` et `--fan-mode max` n'ont rien à commander
-(les ventilateurs y sont lus 0 tr/min, ce qui peut être une limite du capteur sur ce modèle autant
-qu'une absence de souffle). Les items 21 et 22 ne sont donc pas réglés par le seul fait que
-`Mac15,14` soit dans la liste desktop : sans contrôleur, la courbe par modèle reste une écriture
-sans effet.
+| Configuration | Fans | 128 tokens | 512 tokens (même prompt) | 16k → 512 tokens | horloge GPU lue |
+|---|---|---|---|---|---|
+| Contrôle (tête de draft éteinte) | default | 53,9 / 49,5 / 56,6 | 34,5 / 34,6 | 31,1 | 362-786 MHz |
+| Tête de draft 8 bits (item 13) | default | 53,7 / 49,5 / 49,0 | 33,4 / 35,1 | 31,3 | 426-766 MHz |
+| Tête 8 bits | max (3 640 tr/min) | 57,4 / 56,5 / 55,3 | 34,5 / 36,1 | 31,7 | 493-792 MHz |
+| Tête 8 bits + profondeur par round | max (3 640 tr/min) | 54,7 / 51,8 / 48,9 | 34,6 / 36,8 | 32,0 | 504-793 MHz |
 
-**Ce que la mesure exige désormais** : ouvrir une fenêtre, laisser le die redescendre sous ~40 °C
-avant de charger, et espacer les bras — les passes 2 et 3 du ladder ont mesuré la même configuration
-à 79 et à 12 tok/s à une heure d'écart, ce qui n'est pas une variance du moteur mais une dérive de
-la machine. Le ladder enregistre la température et l'horloge GPU à chaque run pour que cette
-lecture soit possible.
+**Lecture sobre de la passe 4.** Tête de draft et profondeur par round ne gagnent rien
+d'appairable : les écarts tiennent dans la dispersion des runs. La ventilation fait fonctionner la
+machine (die à 28-33 °C au lieu de 46-48) et stabilise le débit ; elle ne l'élève pas. Le plafond
+mesuré dans cette configuration est **~55 tok/s** sur réponse courte, ~35 sur 512 tokens, ~31 depuis
+un prompt de 16 000 tokens — loin des 123-129 tok/s du M5 Max : **l'objectif de 80 tok/s n'est pas
+atteint par les boutons.**
+
+**Où est la bride, mesuré.** L'horloge GPU lue pendant un décodage soutenu reste entre 400 et
+800 MHz pour 13-15 W de puissance GPU sur une part de 60 cœurs. Le décodage de l'Ultra n'est donc
+borné ni par la bande passante (819 GB/s), ni par la chaleur (28 °C), ni par l'acceptation des
+drafts (75-84 acceptés sur 135-160, identique bras par bras) : il est borné par **le travail qu'on
+donne au GPU**. C'est la nature exacte des items 4 à 7 — 31 008 declines
+`fallback.nax_profile.no_matrix_units` sur un seul bras, les produits et experts de prompt non
+fusionnés, le read hyper-connection refusé par classe. Tant que ces lanes ne sont pas écrites pour
+la génération 15, chaque pas reste une suite de lances MLX séparées, et l'Ultra n'est pas borné par
+ce qu'il a de meilleur.
+
+**Retour en arrière assumé.** Le commit 895e95af de cette branche rendait la tête de draft quantifiée
+active par défaut à partir de 96 GiB, « parce que la place est là ». Il est annulé (e78fcf51), et
+`tests/test_inkling_draft_head_stays_opt_in.py` empêche que ça revienne : **la RAM d'une machine
+n'est pas une receipt**, et la preuve qui avait servi (44 → 70 tok/s) était une différence d'état
+thermique, pas une différence de configuration.
+
+**Ce que la mesure exige désormais** : ouvrir une fenêtre, ramener le die sous ~40 °C avant de
+charger, enregistrer température et horloge GPU à chaque run, et comparer des bras **appairés** —
+une configuration mesurée deux fois dans la même fenêtre, pas une table lue une fois. Les passes 2
+et 3 ont mesuré 96 puis 8 tok/s la même configuration à une heure d'écart : ce n'était pas du bruit
+de moteur, c'était une dérive de machine. Prochaine question à trancher par mesure appairée : la
+bride est-elle le profil choisi (`sustained`, long-context-safe, par défaut de `mtplx serve`) ou
+l'absence de lanes fusionnées gen 15 — dans l'ordre, les deux.

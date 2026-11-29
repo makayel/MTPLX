@@ -44,11 +44,10 @@ HEAD_8 = {"MTPLX_INKLING_DRAFT_HEAD_BITS": "8"}
 DEPTH_AUTO = {"MTPLX_INKLING_DEPTH": "auto"}
 
 SEQUENCE = [
-    {"LABEL": "control-off-fanmax", "FAN": "max", **HEAD_OFF},
+    {"LABEL": "control-off-defaultfans", "FAN": "default", **HEAD_OFF},
+    {"LABEL": "draft-head-8-defaultfans", "FAN": "default", **HEAD_8},
     {"LABEL": "draft-head-8-fanmax", "FAN": "max", **HEAD_8},
     {"LABEL": "draft-head-8-depth-auto-fanmax", "FAN": "max", **HEAD_8, **DEPTH_AUTO},
-    {"LABEL": "draft-head-8-depth-auto-defaultfans", "FAN": "default", **HEAD_8, **DEPTH_AUTO},
-    {"LABEL": "draft-head-8-fanmax-2nd", "FAN": "max", **HEAD_8},
     {"LABEL": "draft-head-8-depth-auto-fanmax-2nd", "FAN": "max", **HEAD_8, **DEPTH_AUTO},
 ]
 
@@ -69,6 +68,11 @@ def macmon() -> dict:
                 "cpu_c": round((sample.get("temp") or {}).get("cpu_temp_avg") or 0, 2),
                 "gpu_c": round((sample.get("temp") or {}).get("gpu_temp_avg") or 0, 2),
                 "fans": [fan.get("rpm") for fan in sample.get("fans") or []],
+                # The clock is what the thermal story is really about: at 47 C this part was read at
+                # gpu_freq_mhz 338 - its floor - while the same arm measured 96 tok/s an hour earlier
+                # at 43 C. Temperature alone hides that; frequency names it.
+                "gpu_mhz": sample.get("gpu_freq_mhz"),
+                "gpu_power_w": round((sample.get("gpu_power") or 0) * 1000, 1),
                 "gpu_mem_gib": round((sample.get("gpu_mem_in_use") or 0) / 1024**3, 2),
                 "pressure": (sample.get("memory") or {}).get("pressure_percent"),
             }
@@ -155,13 +159,16 @@ def measure(env: dict, rows: list, baseline_c: float, shape: str, content: str, 
             "active_gib": round((row.get("active_memory_bytes") or 0) / 1024**3, 2),
             "cache_gib": round((row.get("cache_memory_bytes") or 0) / 1024**3, 2),
             "ttft_s": row.get("ttft_s"), "gpu_c": after.get("gpu_c"), "fans": after.get("fans"),
+            "gpu_mhz": after.get("gpu_mhz"), "gpu_power_w": after.get("gpu_power_w"),
+            "cpu_c": after.get("cpu_c"),
             "gpu_mem_gib": after.get("gpu_mem_gib"), "pressure": after.get("pressure"),
             "waited_s": gate.get("waited_s"),
         }
         rows.append(record)
         print(f"  {env['LABEL']} {shape} #{attempt}: {record['decode_tok_s']} tok/s | accepted "
               f"{record['accepted']}/{record['drafted']} | peak {record['peak_gib']} GiB | gpu_c "
-              f"{record['gpu_c']} | fans {record['fans']} | waited {record['waited_s']}s", flush=True)
+              f"{record['gpu_c']} @ {record['gpu_mhz']} MHz | fans {record['fans']} | waited "
+              f"{record['waited_s']}s", flush=True)
 
 
 def main() -> int:
