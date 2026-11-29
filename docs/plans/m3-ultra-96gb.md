@@ -461,7 +461,7 @@ launchctl print system/io.opstty.mtplx | head -20                 # restitution 
   plus une vérification, et le prompt de calibration porte une marque absente du prompt de bras —
   sinon la calibration banquifie le préfill froid que le bras doit mesurer.
 
-### 5.7 Le débit : la lecture appairée annule la lecture en table
+## 5.7 Le débit : la lecture appairée annule la lecture en table
 
 Quatre passes du ladder (`scripts/inkling_m3_ultra_decode_ladder.py`), même machine, prompt de
 4 096 tokens déjà en banque, réponse de 128 tokens, sampler du modèle (température 1,0),
@@ -513,3 +513,36 @@ et 3 ont mesuré 96 puis 8 tok/s la même configuration à une heure d'écart : 
 de moteur, c'était une dérive de machine. Prochaine question à trancher par mesure appairée : la
 bride est-elle le profil choisi (`sustained`, long-context-safe, par défaut de `mtplx serve`) ou
 l'absence de lanes fusionnées gen 15 — dans l'ordre, les deux.
+
+### 5.8 Pourquoi l'horloge GPU reste basse (mesuré pendant le décodage)
+
+`scripts/inkling_m3_ultra_gpu_clock_probe.py` échantillonne `macmon` à 100 ms **pendant** la requête,
+sur la fenêtre client exacte, et rend compte du tiers initial / médian / final.
+
+| État | Horloge GPU | actif | utilisé (`scaled`) | W GPU | tok/s |
+|---|---|---|---|---|---|
+| Serveur éveillé, rien à faire | 764-771 MHz | 0,03 | 0,02 | 0,0 | — |
+| Réponse 128 tokens, prompt 4k chaud | 796-1380 (moy 1 201 ; dernier tiers 1 377) | 0,95 | 0,82 | 26-38 | **81,4** |
+| Réponse 1 024 tokens | moy 735 ; 436 puis 480 sur les deux derniers tiers | 0,94-1,00 | 0,90 → 0,30-0,35 | 35 → 7-8 | 43,2 |
+| Réponse 4 096 tokens | ~485 MHz sur toute la durée | 0,98-1,00 | 0,40 → 0,35 | ~9 | 32,0 |
+
+Le die ne dépasse jamais 30 °C (ventilation vérifiée à ~3 640 tr/min) et la puissance GPU reste sous
+40 W : **ce n'est ni thermique ni électrique**, et la part sait monter à 1 380 MHz (connue de
+`macmon`). Le GPU n'est jamais inactif non plus : `gpu_active_ratio` tient à ≈ 1,0. Ce qui s'effondre
+quand la réponse grandit, c'est `gpu_scaled_ratio` (0,90 → 0,35) — la fraction du GPU qu'une lance
+occupe. Un gouverneur d'horloge à qui l'on donne un travail étroit et sérialisé n'a aucune raison de
+monter : 485 MHz et 35 % d'utilisation sont deux lectures du même fait.
+
+Corollaire de méthode, et correction de la passe 4 : une lecture d'horloge prise après la fin d'une
+requête renvoie le repos du régulateur (764 MHz, 338 MHz en repos profond). C'est ce que le ladder
+rapportait en disant « 400-800 MHz ».
+
+### 5.9 Ce que ça implique pour les 80 tok/s
+
+Ils existent déjà sur cette machine dans le régime chaud-court : **81,4 tok/s mesurés**, horloge au
+plafond (1 377 MHz sur le dernier tiers), GPU 95 % actif et 82 % utilisé. Ce qui les fait tomber à
+43 puis 32 quand la réponse s'allonge, c'est la largeur du travail par lance — donc les items 4 à 7
+(lanes fusionnées gen 15) et les largeurs de prefill/verify (items 5 et 8 : 2 048 → 4 096 lignes).
+Le prochain bras à écrire est celui qui prouve qu'une lance fusionnée fait remonter
+`gpu_scaled_ratio` : le probe d'horloge en est le juge, maintenant qu'il mesure pendant le travail
+et non après.
