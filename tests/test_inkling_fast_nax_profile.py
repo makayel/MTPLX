@@ -3,8 +3,9 @@
 Every panel of 1-8 and 16 rows (24 heads of 16 relative values), with a bf16 and a float32 basis of
 1,024 columns, must equal the library's product bit for bit; a float16 stream and the switch keep
 the library's launch. On a GPU with matrix units (generation 17 and up) the launch must be proven
-and taken; on one without (M1 to M4) it must decline before it is built, counted, and the library's
-product gives the same bits.
+and taken; on one without (M1 to M4, and the M3 Ultra) it must decline before it is built, counted,
+and the library's product gives the same bits. The generation-15 candidate - the library's own simd
+form - is judged in tests/test_inkling_fast_nax_profile_gen15.py.
 """
 
 import pytest
@@ -20,15 +21,22 @@ def _bits(a, b):
 
 
 def _route_taken(key, box):
-    """The launch where this GPU has matrix units; elsewhere the counted decline, nothing decided."""
+    """The launch where this GPU has matrix units; elsewhere the counted decline, nothing decided.
+
+    A verdict is keyed by (rows, K, columns, basis dtype, form): the same shape judged for the
+    matrix-unit launch is a different judgement from the same shape judged for the simd candidate
+    (fast/nax_profile_gen15.py), and neither vouches for the other.
+    """
+
     from mtplx.models.inkling.fast import nax_profile
     from mtplx.models.inkling.fast.library_gemm import gpu_generation
 
+    verdict_key = key + ("nax",)
     if gpu_generation() >= 17:
-        assert nax_profile._VERDICT[key] is True
+        assert nax_profile._VERDICT[verdict_key] is True
         assert not box.get("fallback.nax_profile.no_matrix_units")
     else:
-        assert key not in nax_profile._VERDICT
+        assert verdict_key not in nax_profile._VERDICT
         assert box.get("fallback.nax_profile.no_matrix_units", 0) >= 1, box
 
 

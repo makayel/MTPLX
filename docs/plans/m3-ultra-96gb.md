@@ -546,3 +546,70 @@ plafond (1 377 MHz sur le dernier tiers), GPU 95 % actif et 82 % utilisé. Ce qu
 Le prochain bras à écrire est celui qui prouve qu'une lance fusionnée fait remonter
 `gpu_scaled_ratio` : le probe d'horloge en est le juge, maintenant qu'il mesure pendant le travail
 et non après.
+
+### 5.10 Item 4, premier pas : l'interrupteur du candidat gen 15, pas le kernel
+
+`fast/nax_profile.py` garde sa porte fermée sur l'Ultra (`fallback.nax_profile.no_matrix_units`,
+**31 008 déclins comptés** dans le bras mesuré `reference` / pack `optimized-speed` / largeur 16k, receipt
+`ultra-run1/inkling-m3ultra-reference-ref-optimized-speed-16k-2026-11-28T210027Z`). Ce qui est ajouté
+est la place où une candidate gen 15 peut être proposée et jugée, pas la candidate elle-même :
+
+- `MTPLX_INKLING_NAX_PROFILE_CANDIDATE=simd` : un Mac sans unités tensorielles peut être invité à
+  tenter la autre forme de la bibliothèque. Sans demande, rien ne change — même porte, même compteur,
+  mêmes bits.
+- Un verdict est désormais indexé par **(lignes, K, colonnes, dtype de la base, forme)** : une preuve
+  pour la forme à unités tensorielles ne répond pas de la forme simdgroup, et inversement.
+- Le kernel d'une candidate est **mis en cache par son texte source**. Un cache par nom seul garde le
+  premier kernel construit pour tout le processus : la candidate suivante, ou le bras suivant, serait
+  servi par un launch jamais jugé sur sa propre question. (C'est un défaut trouvé par un test, pas une
+  précaution inventée.)
+- `_SOURCE_SIMD` est `None` : la porte refuse **par nom** (`fallback.nax_profile.no_candidate_source`)
+  plutôt que de lancer une supposition.
+
+Pourquoi le kernel n'est pas écrit. Deux formes ont été tentées sur ce poste M5, et elles ont appris
+ceci (écrit dans le module, à l'endroit où la source ira) :
+
+1. `metal::simdgroup_matrix<T, rows, cols>` n'est pas l'API Metal habituelle dans un kernel MLX :
+   `utils.h` de MLX met sa propre `simdgroup_matrix` dans l'espace `metal::` et son `static_assert`
+   n'admet que **8x8** — d'où l'assertion de `steel::BaseMMAFrag`, « Only 8 x 8 fragment matrices are
+   currently supported ». Un carreau 32x32 y est un tableau 4x4 de fragments 8x8 ; une matrice
+   d'opérande 32x16 n'existe pas.
+2. Ce tableau est `steel::MMATile`, et `BlockMMA` (steel/gemm/mma.h) en est l'usage par la
+   bibliothèque — c'est la forme à copier : fragments dans le **type accumulateur** (float32) avec les
+   bfloat16 fondus au chargement ; `for kk in 0..BK pas de 8` sur K ; `tile_matmad(Ctile, Atile,
+   BTile, Ctile)` accumulé en place, N en serpentin ; opérandes acheminées par mémoire threadgroup
+   via `BlockLoader` ; et le pointeur de chaque simdgroup porte déjà la coordonnée de son fil,
+   `BaseMMAFrag::get_coord(thread_index_in_simdgroup)` — chaque fil tient 2 éléments d'un fragment 8x8
+   à fm = (qid&4) + ((fil/2)%4), fn = (qid&2)*2 + (fil%2)*2, qid = fil/4. Les décalages de fragments
+   sont (i*8)*w_x lignes par (j*8)*w_y colonnes avec w_x, w_y l'agencement des simdgroups (WM, WN),
+   pas 1 et 1 ; et les bornes que `load_safe` vérifie sont des décalages de fragment, pas la ligne du
+   fil.
+
+Écrire une candidate qui ne reproduit pas cette forme ne teste pas la question du plan (« la forme de
+la bibliothèque, lancée par nous sans son dispatch, bat-elle son launch sur cette part ? ») mais une
+autre (« une arithmétique à nous tombe-elle d'accord avec la sienne ? ») — et sur une machine qui ne
+peut pas juger, le résultat est un `refused` qui décrit notre bug, pas le matériel. Les compteurs de
+mesure ne valent pas la peine d'être pollués par ça. La candidate sera écrite en copiant `BlockMMA`,
+jugée bit à bit sur l'Ultra, puis jugée en tok/s et en `gpu_scaled_ratio` par le probe (§5.8).
+
+`tests/test_inkling_fast_nax_profile_gen15.py` tient la discipline : un Mac non invité ne voit rien
+changer ; un Mac invité est refusé par nom et servi par les bits de la bibliothèque ; une candidate qui
+ne se prouve pas est déclinée, jamais approximée ; une part à unités tensorielles garde son launch
+prouvé ; et deux candidates sont deux launches.
+
+**Note d'environnement, à régler et non à contourner.** Sur ce poste (CPython 3.11.15, build uv), la
+suite complète segfault dans `tests/test_kv_attention_trace_526.py::test_an_abandoned_trace_does_not_
+leave_later_calls_labelled_as_traces` — **avec ou sans** les changements de cette branche, vérifié en
+remisant les trois fichiers. Seul, ce test échoue proprement (`SystemError: unknown opcode`, stderr
+`XXX lineno: 2, opcode: 149`) au moment où `VllmMetalPagedKVCache(...)` est construit ; dans la suite
+complète il tue le processus, avec une frame dans `mtplx/cache_state.py:1122 capacity` ou
+`mtplx/attention_context.py:217 compiled_dispatch`. Le test provoque délibérément l'échec d'un corps
+d'étape compilé (`np.asarray` sur un tableau mlx dans un corps tracé) et vérifie que le dispatcheur
+s'en relève ; c'est ce chemin (corps tracé interrompu par un `ValueError` de numpy) qui ne se relève
+pas sur ce palle d'interpréteur. À creuser comme item propre, pas à esquiver.
+
+Sans rapport mais voisin : `mtplx/_engine.cpython-311-darwin.so` dans l'arbre de travail ne se charge
+pas ici (`Library not loaded: @rpath/libmlx.dylib`, cherche `MTPLX/mlx/lib/`, un arrangement de build
+sur source qui n'existe plus) — l'artefact date du 28 nov., il est hors git, et il est à reconstruire
+contre le mlx du venv plutôt qu'à laisser traîner : un engine qui n'existe pas et un engine qui
+existaient ne sont pas la même chose à mesurer.
