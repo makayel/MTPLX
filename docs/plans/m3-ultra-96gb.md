@@ -597,6 +597,16 @@ changer ; un Mac invité est refusé par nom et servi par les bits de la bibliot
 ne se prouve pas est déclinée, jamais approximée ; une part à unités tensorielles garde son launch
 prouvé ; et deux candidates sont deux launches.
 
+Et la porte est vérifiée sur la part elle-même (`scripts/inkling_m3_ultra_gate_probe.py`, receipt
+`studio01:~/llm/receipts/m3-ultra/gate/g15d-gate-2026-11-29T102741Z.json`, source de la lane
+`~/work/mtplx-m3ultra`, python du venv de production 2.13.3 / MLX 0.32.2, aucun serveur touché) :
+`applegpu_g15d`, génération 15, « Ultra-class, no tensor units, 819 GB/s published » ; sans demande
+`no_matrix_units` compté, bits de la bibliothèque servis, rien jugé ; avec `simd` demandé,
+`no_candidate_source` compté, bits de la bibliothèque servis, rien jugé — donc pas de `refused:` qui
+ressemblerait à un verdict sur les bits alors qu'aucun launch n'a eu lieu. Le même receipt note
+`max_buffer_length` 62 620 631 040 octets et `max_recommended_working_set_size` 83 494 174 720 octets
+(77,76 GiB), qui intéressent les items 12 et 13 plus tard.
+
 **Note d'environnement, à régler et non à contourner.** Sur ce poste (CPython 3.11.15, build uv), la
 suite complète segfault dans `tests/test_kv_attention_trace_526.py::test_an_abandoned_trace_does_not_
 leave_later_calls_labelled_as_traces` — **avec ou sans** les changements de cette branche, vérifié en
