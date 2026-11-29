@@ -623,3 +623,65 @@ pas ici (`Library not loaded: @rpath/libmlx.dylib`, cherche `MTPLX/mlx/lib/`, un
 sur source qui n'existe plus) — l'artefact date du 28 nov., il est hors git, et il est à reconstruire
 contre le mlx du venv plutôt qu'à laisser traîner : un engine qui n'existe pas et un engine qui
 existaient ne sont pas la même chose à mesurer.
+
+### 5.11 La candidate gen 15 est écrite, et les six tiles de la bibliothèque sont prouvés sur l'Ultra
+
+§5.10 est dépassé sur un point : `_SOURCE_SIMD` a une source. C'est une copie de la forme de la
+bibliothèque, lue dans le paquet installé (`library_gemm.library("simd_form")` : `GEMMKernel` et sa
+boucle d'étapes à mémoire threadgroup, `BlockLoader` qui décide quel simdgroup achemine quelle tranche
+des opérandes, `BlockMMA` et ses fragments 8x8 en float32, K par pas de 8, N en serpentin, un seul
+arrondi en bfloat16 au magasin). Ce qui n'est pas copié est le **choix** des carreaux par la
+bibliothèque : `BM, BN, BK, WM, WN` arrivent comme arguments de gabarit, et la candidate n'a droit
+qu'aux carreaux que la bibliothèque elle-même utilise pour ce produit — les six que `mlx.metallib`
+nomme en bfloat16 `nn` (`nax_profile.SIMD_TILES`) : (32,32,16,2,2), (32,64,16,1,2), (64,32,32,2,2),
+(64,32,8,4,1), (64,64,16,1,2), (64,64,16,2,2). Demander un autre carreau est refusé par nom
+(`fallback.nax_profile.bad_simd_tile`), compté, et le produit de la bibliothèque sert.
+
+Deux boutons : `MTPLX_INKLING_NAX_PROFILE_CANDIDATE=simd` et
+`MTPLX_INKLING_NAX_PROFILE_SIMD_TILE=BM,BN,BK,WM,WN`. Le verdict est indexé par (lignes, K, colonnes,
+dtype de la base, forme, carreau) : une preuve ne répond pas des autres largeurs ni des autres carreaux.
+
+**Prouvé sur la part** (`scripts/inkling_m3_ultra_gate_probe.py`, receipts
+`studio01:~/llm/receipts/m3-ultra/gate/final-tiles/gate2_*.json` du 29 nov., source de la lane
+`~/work/mtplx-m3ultra`, python 2.13.3 / MLX 0.32.2, `applegpu_g15d`, serveur jamais touché) : **les six
+carreaux sont prouvés bit à bit**, sur les deux formes du panneau — 24 lignes (un pas de décodage) et
+49 152 lignes (une invite de 2 048 lignes × 24 têtes) — sans aucun compteur `fallback.*` et avec les
+bits du produit de la bibliothèque servis. La candidate n'est donc pas une arithmétique approchante :
+sur cette part, c'est le même produit, au bit près.
+
+**Ce que ça ne dit pas encore.** Le même probe mesure le coût par appel dans le même processus, à
+côté d'un serveur au repos et sans fenêtre thermique : 0,335 à 0,369 ms pour nous contre 0,352 à
+0,387 ms pour la bibliothèque à 49 152 lignes, 0,19 à 0,22 ms à 24 lignes. **Pas de gain par appel.**
+Ce qui change, c'est le nombre de lances : notre launch envoie une lance, et le produit de la
+bibliothèque envoie sa conversion (`basis.astype`) puis son gemm — plus sa réduction quand il découpe
+en K. La base est convertie une fois par couche et gardée (`_bf16_basis`, 16×1 024 bfloat16, plafond
+de 64 entrées), ce qui retire une lance par appel du circuit de décodage §5.7 mesuré comme limité par
+les lances. Est-ce que ça remonte `gpu_scaled_ratio` et les tok/s servis ? C'est la seule question qui
+reste sur cet item, et c'est une fenêtre de mesure qui y répond, pas ce probe.
+
+**Deux pièges relevés, à ne pas refaire.** `mx.fast.metal_kernel` compte sa grille en **fils**, pas en groupes de fils : une grille (1,1,1) avec un groupement de 128 ne
+lance qu'un fil, et la candidate
+sortait des zéros ; il faut `(carreaux_x × fils_par_groupement, carreaux_y, 1)`. Et un gabarit de
+méthode membre sur un type dépendant s'écrit `kernel_t::template gemm_loop<...>` — sans `template`,
+le compilateur lit `<` comme une comparaison et dit « reference to overloaded function could not be
+resolved ».
+
+**Vu sur le M5, pour ce que ça vaut** : le même launch, face au produit NAX de la bibliothèque sur
+50 331 648 valeurs, diffère sur **313** d'entre elles (0,001 %, max 0,031) — du dernier bit
+d'accumulation, l'ordre en K étant le seul écart possible ; et sur des panneaux étroits, MLX sur le M5
+utilise déjà sa forme simdgroup, où la candidate est prouvée bit à bit. Les six carreaux donnent des
+bits identiques entre eux : l'ordre en K est par pas de 8 ascendant quel que soit BM/BN/BK.
+
+`tests/test_inkling_fast_nax_profile_gen15.py` tient la discipline : la candidate donne le produit sur
+chaque carreau et chaque forme du panneau (comparé à un produit float32, à l'arrondi près) ; les
+carreaux sont ceux installés et un autre est refusé par nom ; une base est convertie une fois, par la
+conversion de la bibliothèque, bit à bit ; le verdict est rendu une fois par forme et carreau et un
+candidat décliné rend les bits de la bibliothèque, jamais une approximation de soi ; une part à unités
+tensorielles garde son launch prouvé quel que soit ce qu'on demande ; et un refus de porte ne construit
+aucun kernel.
+
+**Prochain bras sur cet item** : une fenêtre appariée sur studio01 — `CANDIDATE=simd` hors service puis
+dans le service, même config, `MTPLX_INKLING_NAX_PROFILE_SIMD_TILE` fait défiler les carreaux qui ont
+prouvé, jugé en tok/s et en `gpu_scaled_ratio` par le probe d'horloge (§5.8), avec le serveur remise en
+place à la fin. Tant que ce bras n'a pas tourné, la candidate reste opt-in et rien de tout ceci n'est
+un débit.

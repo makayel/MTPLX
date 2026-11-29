@@ -17,6 +17,8 @@ and what it includes) are left out. Parts:
 * ``"matrix_units"``: ``mlx::steel::gemm_loop`` (one simdgroup's tile of a product on the matrix
   units, the K axis in order), ``NAXTile`` and ``dispatch_bool``: what the library's split-K and
   regular products run inside each simdgroup on Macs with matrix units.
+* ``"simd_form"``: ``GEMMKernel``, ``BlockMMA``, ``BlockLoader`` and their alignment dispatch: the
+  library's product on a Mac without matrix units, which is what such a Mac runs for ``a @ b``.
 * ``"matvec"``: ``GEMVKernel`` (the library's mat-vec, ``run`` a static device function).
 * ``"elementwise"``: the library's elementwise operations (``Divide``, ``Multiply``, ``Tanh``, ...),
   as its unary and binary launches apply them.
@@ -48,6 +50,13 @@ def _root() -> Path:
 _PARTS = {
     "matrix_units": (("steel/gemm/gemm_nax.h",),
                      ("auto gemm_loop(", "struct NAXTile", "dispatch_bool", "MetalPerformancePrimitives")),
+    # The dense product as the library writes it on a Mac without matrix units: GEMMKernel (the
+    # threadgroup-staged tile loop), BlockMMA (its 8x8 simdgroup fragments, in the accumulator type),
+    # BlockLoader (which simdgroup stages which slice of the operands) and the alignment dispatch.
+    # Read from the installed package rather than reinvented, so a launch built on it is the library's
+    # own form of the product, launched without the library's choice of tiles.
+    "simd_form": (("steel/gemm/gemm.h",),
+                  ("struct GEMMKernel", "struct BlockMMA", "struct BlockLoader", "gemm_loop", "struct GEMMParams")),
     "matvec": (("gemv.h",), ("struct GEMVKernel", "static METAL_FUNC void run(")),
     "elementwise": (("binary_ops.h", "unary_ops.h"), ("struct Divide", "struct Multiply", "struct Tanh")),
 }

@@ -23,15 +23,15 @@ def _bits(a, b):
 def _route_taken(key, box):
     """The launch where this GPU has matrix units; elsewhere the counted decline, nothing decided.
 
-    A verdict is keyed by (rows, K, columns, basis dtype, form): the same shape judged for the
-    matrix-unit launch is a different judgement from the same shape judged for the simd candidate
-    (fast/nax_profile_gen15.py), and neither vouches for the other.
+    A verdict is keyed by (rows, K, columns, basis dtype, form, tile): the same shape judged for the
+    matrix-unit launch is a different judgement from the same shape judged for the simd candidate on
+    any of its tiles (fast/nax_profile_gen15.py), and neither vouches for the other.
     """
 
     from mtplx.models.inkling.fast import nax_profile
     from mtplx.models.inkling.fast.library_gemm import gpu_generation
 
-    verdict_key = key + ("nax",)
+    verdict_key = key + ("nax", None)
     if gpu_generation() >= 17:
         assert nax_profile._VERDICT[verdict_key] is True
         assert not box.get("fallback.nax_profile.no_matrix_units")
