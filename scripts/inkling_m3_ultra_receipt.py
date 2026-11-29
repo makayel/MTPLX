@@ -151,6 +151,13 @@ SWITCH_ORDER: tuple[tuple[str, str, str, tuple[str, str], str], ...] = (
     ("sw-chunk-2048", "64k", "MTPLX_PREFILL_CHUNK_SIZE", ("2048",), "item 8: the width today's receipts were measured at"),
     ("sw-chunk-4096", "64k", "MTPLX_PREFILL_CHUNK_SIZE", ("4096",), "item 8: the width the plan asks an Ultra to be qualified at"),
     ("sw-prompt-sync", "64k", "MTPLX_INKLING_PROMPT_SYNC", ("1",), "item 9: synchronous visit handover vs the async default (4.2 step 4)"),
+    # The same four questions at 16k, where a cold prefill costs seconds instead of minutes: the cheap
+    # bracket the plan's item 8 asks for (512 / 2,048 / 4,096 lignes à 16k et 64k), and the width a
+    # verdict can be repeated at.
+    ("sw-chunk-512-16k", "16k", "MTPLX_PREFILL_CHUNK_SIZE", ("512",), "item 8: the width bracket at 16k, where an arm can be repeated"),
+    ("sw-chunk-2048-16k", "16k", "MTPLX_PREFILL_CHUNK_SIZE", ("2048",), "item 8: the width today's receipts were measured at, at 16k"),
+    ("sw-chunk-4096-16k", "16k", "MTPLX_PREFILL_CHUNK_SIZE", ("4096",), "item 8: 4,096 rows on an Ultra, at 16k"),
+    ("sw-prompt-sync-16k", "16k", "MTPLX_INKLING_PROMPT_SYNC", ("1",), "item 9: synchronous handover vs the async default, at 16k"),
     ("sw-nax-off", "16k", "MTPLX_INKLING_NAX_PROFILE", ("0",), "item 4: what the RC6 profile lane's decline costs on this part"),
     ("sw-fallback-route", "16k", FALLBACK_ROUTE_ENV, ("1",), "items 4-7: the M1-M4 route, and the fallback.* counters it prints (4.2 step 5)"),
     ("sw-depth-auto", "16k", "MTPLX_INKLING_DEPTH", ("auto",), "items 11-12: the depth controller choosing per round on Ultra loads"),
@@ -247,7 +254,9 @@ def switch_arms() -> list[Arm]:
                     pack=pack,
                     width=width,
                     switches=((name, value),),
-                    runs=2,
+                    # A 16k prefill is cheap enough to repeat: three runs of an arm there, two of a 64k
+                    # one, because the repetition rule is what a verdict rests on.
+                    runs=3 if width == "16k" else 2,
                     max_tokens=512 if width == "16k" else 256,
                     context_window=None,
                     question=question,
@@ -1004,10 +1013,16 @@ CALIBRATION_MARKER = (
 )
 
 
-def stream_chat(port: int, content: str, max_tokens: int) -> dict[str, Any]:
+def stream_chat(port: int, content: str, max_tokens: int, *, cold: bool = False) -> dict[str, Any]:
     """One streamed request, timed at the client: the first token is the first content or
     reasoning delta, not the moment prefill started (mistakes/, the-first-2-11-2-…-keyed-on-the-
-    first-streamed-event)."""
+    first-streamed-event).
+
+    ``cold`` asks the daemon to bypass its session bank (``x-mtplx-cache-mode: bypass``, the same
+    control the AIME runners use). A measured arm run must prefill the prompt it names: a width or a
+    handover switch read on a restored prefix measures the restore, not the switch (measured on the
+    Ultra on 2026-11-29, where an arm's "prefill" came back as 1 new token over 2.1 s and read as
+    6.6 tok/s)."""
 
     payload = {
         "model": "default",
@@ -1016,10 +1031,13 @@ def stream_chat(port: int, content: str, max_tokens: int) -> dict[str, Any]:
         "max_tokens": int(max_tokens),
         **SAMPLER,
     }
+    headers = {"content-type": "application/json", "accept": "application/json"}
+    if cold:
+        headers["x-mtplx-cache-mode"] = "bypass"
     request = urllib.request.Request(
         server_url(port, "/v1/chat/completions"),
         data=json.dumps(payload).encode("utf-8"),
-        headers={"content-type": "application/json", "accept": "application/json"},
+        headers=headers,
     )
     started = time.perf_counter()
     first_token_s: float | None = None
@@ -1140,7 +1158,7 @@ def calibrate_width(port: int, arm: Arm) -> dict[str, Any]:
 def measure_run(port: int, arm: Arm, blocks: int, run_number: int) -> dict[str, Any]:
     before = counters_of(http_json(server_url(port, "/health"), timeout=30.0))
     thermal_before = die_temperature()
-    streamed = stream_chat(port, prompt_text(blocks), arm.max_tokens)
+    streamed = stream_chat(port, prompt_text(blocks), arm.max_tokens, cold=True)
     latest, health, _snapshot = server_metrics(port)
     thermal_after = die_temperature()
     after = counters_of(health)
@@ -1166,6 +1184,14 @@ def measure_run(port: int, arm: Arm, blocks: int, run_number: int) -> dict[str, 
         "active_memory_bytes": int(latest.get("active_memory_bytes") or 0) or None,
         "wired_limit_bytes": int(latest.get("wired_limit_bytes") or 0) or None,
         "cache_hit": latest.get("cache_restore_time_s") is not None,
+        # What the daemon actually prefilled for this request, and at what width: an arm that names a
+        # chunk size has to be read at that chunk size, on a prompt it prefilled rather than restored.
+        "new_prefill_tokens": number(latest.get("new_prefill_tokens")),
+        "cached_tokens": number(latest.get("cached_tokens")),
+        "cache_restore_time_s": number(latest.get("cache_restore_time_s")),
+        "session_restore_mode": latest.get("session_restore_mode"),
+        "prefill_chunk_size": latest.get("prefill_chunk_size"),
+        "prefill_chunks": latest.get("prefill_chunks"),
         "finish_reason": latest.get("finish_reason") or streamed["finish_reason"],
         "completion_characters": streamed["completion_characters"],
         "request_id": latest.get("request_id"),
@@ -1213,6 +1239,19 @@ def arm_verdict(
             f"the prompt served {min(widths)}-{max(widths)} tokens against a target of "
             f"{arm.target_prompt_tokens}"
         )
+    # A width or a handover switch is a statement about the prefill. Read it on a prompt the daemon
+    # actually prefilled: an arm whose first run restored its prefix measures the restore (measured on
+    # the Ultra on 2026-11-29, where a 64k arm's "prefill" was 1 new token in 2.1 s - 6.6 tok/s - and
+    # the widths of the same table differed by 60x for that reason alone).
+    for run in runs[:1]:
+        prefilled = run.get("new_prefill_tokens")
+        asked = int(run.get("prompt_tokens") or 0)
+        if isinstance(prefilled, (int, float)) and asked and prefilled < 0.9 * asked:
+            reasons.append(
+                f"its first run restored {asked - int(prefilled)} of {asked} prompt tokens from the "
+                "session bank instead of prefilling them: a width switch cannot be read from a "
+                "restored prefix"
+            )
     if any(run.get("finish_reason") != "length" for run in runs):
         reasons.append(
             "an answer was cut before its token budget: "
