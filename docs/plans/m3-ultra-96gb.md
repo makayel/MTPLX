@@ -461,7 +461,7 @@ launchctl print system/io.opstty.mtplx | head -20                 # restitution 
   plus une vérification, et le prompt de calibration porte une marque absente du prompt de bras —
   sinon la calibration banquifie le préfill froid que le bras doit mesurer.
 
-## 5.7 Le débit : la lecture appairée annule la lecture en table
+### 5.7 Le débit : la lecture appairée annule la lecture en table
 
 Quatre passes du ladder (`scripts/inkling_m3_ultra_decode_ladder.py`), même machine, prompt de
 4 096 tokens déjà en banque, réponse de 128 tokens, sampler du modèle (température 1,0),
