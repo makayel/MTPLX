@@ -50,11 +50,17 @@ Usage on the Ultra (see the driver's header for the full sequence)::
 
 Modes that touch no GPU and may be run anywhere: ``arms``, ``groups``, ``validate``,
 ``--self-check``.
+
+Narrowing a pass: ``MTPLX_M3ULTRA_WIDTHS`` picks the widths (``16k`` alone measures only the 16k rows)
+and ``MTPLX_M3ULTRA_ARMS`` picks arms by glob (``ref-*-16k,sw-chunk-*-16k``). A filter is a subset of
+the table, never a rewrite of it: the plan is the table, a run measures some of it, and each receipt
+carries the arm it measured. A pattern matching nothing is refused.
 """
 
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -87,6 +93,7 @@ FALLBACK_ROUTE_ENV = "MTPLX_FORCE_GPU_FAMILY_FALLBACK"
 DOWNLOAD_ENV = "MTPLX_M3ULTRA_ALLOW_DOWNLOAD"
 PACK_ENV = "MTPLX_M3ULTRA_PACK"
 WIDTHS_ENV = "MTPLX_M3ULTRA_WIDTHS"
+ARMS_ENV = "MTPLX_M3ULTRA_ARMS"
 FAN_MODE_ENV = "MTPLX_M3ULTRA_FAN_MODE"
 FAN_MODES = ("default", "smart", "max")
 
@@ -288,13 +295,42 @@ def capacity_arms() -> list[Arm]:
     ]
 
 
-def arms(stage: str | None = None) -> list[Arm]:
-    planned: list[Arm] = []
+def planned_arms(stage: str | None = None) -> list[Arm]:
+    built: list[Arm] = []
     for name in STAGES:
         if stage not in (None, name):
             continue
-        planned += {"reference": reference_arms, "switches": switch_arms, "capacity": capacity_arms}[name]()
-    return planned
+        built += {"reference": reference_arms, "switches": switch_arms, "capacity": capacity_arms}[name]()
+    return built
+
+
+def arms(stage: str | None = None) -> list[Arm]:
+    return selected_arms(planned_arms(stage))
+
+
+def selected_arms(planned: list[Arm]) -> list[Arm]:
+    """The arms a run will measure: the whole table, or a named subset (``MTPLX_M3ULTRA_ARMS``, a
+    comma list of arm-id globs).
+
+    Measuring four arms of a twenty-nine-arm table is honest when the receipt says which four it
+    measured - which every arm's receipt does, in its own ``arm_id`` and in the plan this driver prints
+    before it spends a minute of GPU. A pattern is checked against the whole table, not against one
+    stage's rows, so a filter that names a 64k arm is not refused by a call that was asked only about
+    the reference stage; a pattern matching no arm at all is refused, because a typo in a filter should
+    not quietly measure nothing.
+    """
+
+    raw = os.environ.get(ARMS_ENV, "").strip()
+    if not raw:
+        return planned
+    patterns = [pattern.strip() for pattern in raw.split(",") if pattern.strip()]
+    kept = [arm for arm in planned if any(fnmatch.fnmatch(arm.arm_id, pattern) for pattern in patterns)]
+    universe = planned_arms(None)
+    unmatched = [pattern for pattern in patterns
+                 if not any(fnmatch.fnmatch(arm.arm_id, pattern) for arm in universe)]
+    if unmatched:
+        raise SystemExit(f"{ARMS_ENV}: no arm matches {', '.join(unmatched)}")
+    return kept
 
 
 def groups(stage: str | None = None) -> dict[str, list[Arm]]:
@@ -1671,7 +1707,7 @@ def self_check() -> int:
     """
 
     failures: list[str] = []
-    narrowed = {name: os.environ.pop(name, None) for name in (WIDTHS_ENV, PACK_ENV, DOWNLOAD_ENV)}
+    narrowed = {name: os.environ.pop(name, None) for name in (WIDTHS_ENV, PACK_ENV, DOWNLOAD_ENV, ARMS_ENV)}
 
     def expect(condition: bool, label: str) -> None:
         if not condition:
