@@ -680,8 +680,45 @@ candidat décliné rend les bits de la bibliothèque, jamais une approximation d
 tensorielles garde son launch prouvé quel que soit ce qu'on demande ; et un refus de porte ne construit
 aucun kernel.
 
-**Prochain bras sur cet item** : une fenêtre appariée sur studio01 — `CANDIDATE=simd` hors service puis
-dans le service, même config, `MTPLX_INKLING_NAX_PROFILE_SIMD_TILE` fait défiler les carreaux qui ont
-prouvé, jugé en tok/s et en `gpu_scaled_ratio` par le probe d'horloge (§5.8), avec le serveur remise en
-place à la fin. Tant que ce bras n'a pas tourné, la candidate reste opt-in et rien de tout ceci n'est
-un débit.
+### 5.12 Item 4, jugé en service : la lance est qualifiée, elle ne donne pas les 80 tok/s
+
+Fenêtre appariée sur studio01 le 29 nov. (production remise en place et vérifiée `ok: true` après,
+pid 33069 ; lane `~/work/mtplx-m3ultra` à `ca71ffc1` ; pack forge-local `Optimized-Speed` ;
+`--fan-mode max` sur les trois bras, ventilateurs lus à 3 624-3 647 RPM, die GPU 28,1-32,7 °C ;
+receipts `studio01:~/llm/receipts/m3-ultra/candidate-ab/ab-all.json` et
+`~/.mtplx/logs/request-log-18931.jsonl`, 21 requêtes) : trois bras, même config, le contrôle mesuré
+deux fois, avant et après.
+
+| bras | 4k × 128 tokens | 4k × 512 tokens | `fallback.nax_profile.*` dans la requête |
+|---|---|---|---|
+| `ab1` produit de la bibliothèque | 47,6 / 61,8 / 47,6 → **52,3** | 38,6 / 36,1 → **37,3** | présent sur chaque requête (36 295 déclins) |
+| `ab2` notre launch, carreau (64,64,16,2,2) | 49,8 / 69,4 / 53,5 → **57,6** | 35,4 / 37,3 → **36,4** | **absent de toutes les requêtes** |
+| `ab3` produit de la bibliothèque, encore | 60,7 / 50,7 / 51,4 → **54,3** | 35,5 / 38,3 → **36,9** | présent (39 127 déclins) |
+
+Deux choses sont établies, et elles sont distinctes.
+
+**Qualifiée.** Dans le service, sur les largeurs réelles (panneaux de décodage à 24 lignes et panneaux
+de prefill/verify à des milliers de lignes, `engine.native.w7`/`w8` dans les mêmes requêtes), la porte a
+pris notre launch à chaque profil : zéro `fallback.nax_profile.*` sur les 7 requêtes du bras `ab2`, et
+le compteur revient dès le contrôle suivant. La preuve ne tenait pas seulement dans un processus de
+probe ; elle tient dans le serveur.
+
+**Pas plus vite.** 52,3 → 57,6 → 54,3 : le bras candidat est encadré par ses deux contrôles, et 37,3 →
+36,4 → 36,9 ne se distingue pas. Les horloges ne remontent pas non plus (561/792/440 MHz pour `ab1`,
+605/792/676 pour `ab2`, 757/660/669 pour `ab3`), et le taux d'acceptation est le même d'un bout à
+l'autre (239/443, 233/473, 239/458) : même travail décodé. Supprimer ~36 000 lances de la bibliothèque
+sur une session ne déplaque donc pas le signal mesuré §5.8 — un `gpu_scaled_ratio` qui tombe à 0,35 sur
+réponse longue n'est pas une dette de *nombre* de lances à ces largeurs.
+
+La candidate reste **opt-in** : elle a gagné d'être prouvée et prise, pas d'être plus rapide, et rien de
+cet item ne va en service par défaut (`test_an_unasked_generation_15_mac_sees_nothing_new` tient cette
+porte). Ce que l'item 4 a payé, c'est une forme qui donne les bits de la bibliothèque sur cette part et
+un compteur qui le montre ; où chercher les 80 tok/s s'en trouve déplacé : non pas fusionner le produit
+de profil (fait, sans effet), mais élargir le travail par lance — items 5 à 7 (round fusionné, attention
+de prompt one-launch, commit) et les largeurs de prefill/verify (8, 9, 11).
+
+**Lacune de receipt relevée au passage.** Les noms `proved:nax_profile_...` / `refused:nax_profile_...`
+ne survivent pas dans `/health` ni dans la receipt de requête : `inkling_fast.process` est réinitialisé
+par requête et la preuve n'est comptée qu'une fois par processus. Le compte rendu servi des déclins est
+visible, la preuve une-fois-nommée ne l'est pas — à régler avec l'étiquetage `/health` déjà signalé §5.6, avant qu'un receipt publié s'appuie sur cette
+table pour affirmer une preuve.
